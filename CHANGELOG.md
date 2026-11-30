@@ -6,6 +6,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.3.2] - 2026-11-30
+
+### ✨ 新增功能 (Added)
+
+- **像素序列帧微差棋盘引导全链路打通 (Sprite Sheet Micro-Contrast Checkerboard Guidance)**
+  - **角色工坊 `MOD-02` 像素棋盘分格画布**：选择像素画风或开启像素纯化时，支持按单帧逻辑高度（`32px` / `48px` / `64px`）生成与 `R×C` 帧槽严格整除的微差棋盘画布（带去背兼容的微差安全角标），并支持将 **3D 动作火柴人参考图直接叠加到棋盘网格底图上**联合引导。
+  - **资产锻造台 & MCP 序列帧棋盘适配**：资产锻造台选 `sprite_sheet` 时扩充 `192×192` 高密档位并改用专属多帧分格安全间距规则（彻底消除原单主体 `"FILL 85%-92%"` 指令冲突）；MCP（`s2a_generate_asset` / `s2a_generate_character`）解除 `align_spritesheet` 对微差棋盘引导的限制，支持锁格去背后无缝衔接自动切帧与轴心对齐。
+- **防“假透明棋盘格”负向护栏 (Anti-Hallucinated Checkerboard Guardrail)**
+  - 生图工坊新增 **「禁假透明棋盘底 (`no_checkerboard`)」** 负向护栏，且在未启用微差棋盘引导的常规生图链路中自动注入防灰白假透明格纹约束（启用引导画布时自动剥离该负向词，零冲突）。
+
+### 🎨 算法优化与画质提升 (Changed & Improved)
+
+- **像素棋盘自动去背引擎全面强化**
+  - **抗相位漂移双色校准 & 暖光染边剥离**：改用外圈亮度二分中值校准深浅双色模板 `(bg_light, bg_dark)`，即使模型生成局部错位 1 格仍可稳健去底；新增外突暖光/环境色染薄荷残格剥离与低饱和薄荷洞识别，同时严格保护高饱和火焰/刀光点缀。
+  - **`Chroma` + `Neutral` 双模式内部封闭内洞穿透清除**：`Chroma` 模式放开双色交替大面积帧间空洞面积上限；`Neutral` 浅灰模式新增基于**相邻阶跃边占比校验**的内部棋盘空洞清除，精准掏空角色腿间/框内封闭灰格，同时 `100%` 保护 `#FFFFFF` 白眼与金属高光。
+  - **序列帧已去背透明图防误伤保护**：`sliceAndAlignSpriteSheet` 新增 `isCanvasPreCutout` 检测，对后端已完成棋盘去背的序列帧跳过二次纯色去底与重复纯化。
+- **Pro Studio「纯色 / 棋盘快抠」与 AI 抠图双色背景兼容**
+  - 原「纯色快抠」升级为 **「纯色 / 棋盘快抠」**：自动检测四边交替双色棋盘背景并同时抠除双格与已验证内洞；识别到硬边像素块轮廓时自动跳过 `3px` 半透明颜色反解，保持 `100%` 锋利二值像素边缘。
+  - 本地 GPU AI 抠图后处理（`compose_rgba`）升级支持双峰背景 `(bgc, bgc_alt)` 距离估计与薄荷绿棋盘内洞清理。
+
+### 🛠️ 问题修复 (Fixed)
+
+- **设置页「配置导入 / 导出」无响应与漏项修复**
+  - 修复 Tauri WebView2 下 `Blob + 同步 revokeObjectURL` 导致点击「导出配置 JSON」无响应的问题：改由独立纯净 STA 线程调用系统原生 `rfd::FileDialog`「另存为 / 打开」文件框，导出后自动打开资源管理器定位文件。
+  - 导出结构升级至 `version: 3`，补齐原先遗漏的全局偏好项（`preferences`）与远程模型池（`fetchedModels`）；导入时同步将 `projects` 项目预设恢复至 SQLite，支持同方案原位幂等更新（不再重复克隆冗余方案）、`>8` 启用模型完整保留、UTF-8 BOM 自动剥离以及旧版 `v1 config.json` 向下兼容。
+
+### English Summary (`v0.3.2`)
+
+- **Added**:
+  - **End-to-End Sprite Sheet Checkerboard Pixel Guidance**: Frame-slot-aligned micro-contrast checkerboard canvas (`32px / 48px / 64px` per frame + subtle background-safe corner ticks + automatic **3D Pose stickman overlay**) in Character Workshop `MOD-02`, dedicated multi-frame prompt rules & `192×192` density in Asset Forge, and full `align_spritesheet` checkerboard support in MCP.
+  - **Anti-Fake-Checkerboard Guardrail**: Added `no_checkerboard` guardrail and automatic negative protection against AI-hallucinated fake gray-white transparency grids on non-guided runs.
+- **Changed & Improved**:
+  - **Phase-Tolerant Dual-Tone Cutout & Neutral Pocket Removal**: Luminance-split `(bg_light, bg_dark)` calibration survives 1-cell grid drift, strips warm-glow-contaminated edge spurs, clears large alternating pockets in `Chroma` mode, and adds step-edge-verified enclosed checkerboard pocket removal in `Neutral` mode while protecting `#FFFFFF` eyes/highlights.
+  - **Pro Studio Solid / Checkerboard Cutout & Dual-Peak AI Matting**: `removeSolidBackground` now auto-detects alternating two-tone checkerboard borders and preserves razor-sharp binary edges on pixel art; `compose_rgba` supports bimodal `(bgc, bgc_alt)` estimation and pastel-mint pocket cleanup.
+- **Fixed**:
+  - **Native Settings Config Export & Idempotent Import**: Replaced broken WebView2 Blob downloads with dedicated STA-thread `rfd::FileDialog` Save/Open dialogs + Explorer reveal, exported full `v3` `preferences` + `fetchedModels`, restored `projects` to SQLite on import, deduplicated profiles idempotently, stripped UTF-8 BOMs, and preserved legacy `v1 config.json` compatibility.
+
+---
+
 ## [0.3.1] - 2026-11-27
 
 ### ✨ 新增功能 (Added)

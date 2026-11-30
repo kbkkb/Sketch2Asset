@@ -432,13 +432,15 @@ async fn exec_generate_asset(state: &AppState, args: &Value) -> AppResult<Value>
         .get("pixel_grid_guide")
         .and_then(|v| v.as_u64())
         .map(|n| n as u32);
-    let active_grid_guide = if align_spritesheet || secondary_ref_bytes.is_some() {
+    let can_use_grid_guide = align_spritesheet || secondary_ref_bytes.is_none();
+    let active_grid_guide = if !can_use_grid_guide {
         None
     } else {
         match requested_grid_guide {
             Some(0) => None,
             Some(n) => Some(n.clamp(8, 256)),
             None if archetype == "pixel_sprite" => Some(64),
+            None if align_spritesheet && is_pixel_art => Some(96),
             None => None,
         }
     };
@@ -458,16 +460,57 @@ async fn exec_generate_asset(state: &AppState, args: &Value) -> AppResult<Value>
     let mut used_grid_canvas: Option<(u32, postprocess::PixelGridStyle)> = None;
     let (mut img_bytes, via) = if let Some(grid_cells) = active_grid_guide {
         let (tw, th) = providers::parse_size_dims(&size).unwrap_or((1024, 1024));
-        let (guide_png, cols, rows) =
-            postprocess::render_checkerboard_guide_png(tw, th, grid_cells, grid_guide_style)
-                .map_err(|e| AppError::new(AppErrorCode::Internal, e))?;
-        let guided_prompt = crate::commands::assemble_guided_pixel_prompt(
-            &payload,
-            sketch_bytes.is_some(),
-            cols,
-            rows,
+        let (sheet_r_opt, sheet_c_opt) = if align_spritesheet {
+            let (ir, ic) = postprocess::infer_sprite_grid(&prompt, sprite_rows, sprite_cols);
+            (Some(ir), Some(ic))
+        } else {
+            (None, None)
+        };
+        let pose_overlay_img = if align_spritesheet {
+            secondary_ref_bytes
+                .as_ref()
+                .and_then(|(b, _)| image::load_from_memory(b).ok())
+        } else {
+            None
+        };
+        let (guide_png, cols, rows) = postprocess::render_spritesheet_checkerboard_guide_png(
+            tw,
+            th,
+            grid_cells,
             grid_guide_style,
-        );
+            sheet_r_opt,
+            sheet_c_opt,
+            pose_overlay_img.as_ref(),
+        )
+        .map_err(|e| AppError::new(AppErrorCode::Internal, e))?;
+        let guided_prompt = if align_spritesheet && pose_overlay_img.is_some() {
+            let header = postprocess::build_checkerboard_guide_prompt_rules_with_layout(
+                cols,
+                rows,
+                grid_guide_style,
+                postprocess::PixelGuideLayout::SpriteSheet {
+                    frame_rows: sheet_r_opt,
+                    frame_cols: sheet_c_opt,
+                },
+                sketch_bytes.is_some(),
+                true,
+            );
+            let mut stripped = payload.clone();
+            stripped.background_prompt.clear();
+            format!(
+                "{}\n\n{}",
+                header,
+                crate::commands::assemble_game_asset_prompt(&stripped, sketch_bytes.is_some())
+            )
+        } else {
+            crate::commands::assemble_guided_pixel_prompt(
+                &payload,
+                sketch_bytes.is_some(),
+                cols,
+                rows,
+                grid_guide_style,
+            )
+        };
         let (b, ep) = providers::generate_with_grid_guide(
             &state.http,
             &prof.api_mode,
@@ -570,7 +613,7 @@ async fn exec_generate_asset(state: &AppState, args: &Value) -> AppResult<Value>
                 .get("pixel_palette_colors")
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u32);
-            let (q_img, n_img, scols, _srows) = postprocess::snap_guided_pixel_art(
+            let (mut q_img, n_img, scols, _srows) = postprocess::snap_guided_pixel_art(
                 &dyn_img.to_rgba8(),
                 grid_cells,
                 g_style,
@@ -578,7 +621,42 @@ async fn exec_generate_asset(state: &AppState, args: &Value) -> AppResult<Value>
                 is_tile,
                 requested_palette_colors,
             );
-            let up_w = q_img.width();
+            let blk = (q_img.width() / scols.max(1)).max(1);
+            if align_spritesheet {
+                let (rows, cols) =
+                    postprocess::infer_sprite_grid(&prompt, sprite_rows, sprite_cols);
+                let preserve_vertical_arc = args
+                    .get("preserve_vertical_arc")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (aligned_sheet, aligned_frames) =
+                    postprocess::align_spritesheet_uniform_grid_with_options(
+                        &q_img,
+                        rows,
+                        cols,
+                        0.86,
+                        preserve_vertical_arc,
+                    );
+                q_img = aligned_sheet;
+                aligned_frames_out = aligned_frames;
+                let fw = aligned_frames_out
+                    .first()
+                    .map(|f| f.width())
+                    .unwrap_or(q_img.width() / cols.max(1));
+                let fh = aligned_frames_out
+                    .first()
+                    .map(|f| f.height())
+                    .unwrap_or(q_img.height() / rows.max(1));
+                sprite_grid_meta = Some(json!({
+                    "rows": rows,
+                    "cols": cols,
+                    "frameCount": rows * cols,
+                    "frameWidth": fw,
+                    "frameHeight": fh,
+                    "baselineRatio": 0.86,
+                    "preserveVerticalArc": preserve_vertical_arc
+                }));
+            }
             let mut cursor = io::Cursor::new(Vec::new());
             if image::DynamicImage::ImageRgba8(q_img)
                 .write_to(&mut cursor, image::ImageFormat::Png)
@@ -589,7 +667,7 @@ async fn exec_generate_asset(state: &AppState, args: &Value) -> AppResult<Value>
             if auto_remove_bg {
                 matting_provider = Some("checkerboard_grid_cutout".to_string());
             }
-            detected_block_size = Some((up_w / scols.max(1)).max(1));
+            detected_block_size = Some(blk);
             native_1x_out = Some(n_img);
             skip_resize_on_save = true;
         } else {

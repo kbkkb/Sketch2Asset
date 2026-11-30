@@ -96,6 +96,8 @@ export const api = {
   exportConfigBundle: () => call<string>('export_config_bundle'),
   importConfigBundle: (rawJson: string) =>
     call<AppSettings>('import_config_bundle', { rawJson }),
+  saveConfigBundleDialog: () => call<string | null>('save_config_bundle_dialog'),
+  pickAndImportConfigBundle: () => call<AppSettings | null>('pick_and_import_config_bundle'),
   listMattingModels: () => call<MattingModelInfo[]>('list_matting_models'),
   downloadMattingModel: (modelId: string) =>
     call<MattingModelInfo[]>('download_matting_model', { modelId }),

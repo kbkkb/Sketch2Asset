@@ -1481,6 +1481,16 @@ pub fn compute_grid_axes(
     (cols, rows, cuts_x, cuts_y)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelGuideLayout {
+    SingleSubject,
+    TileTexture,
+    SpriteSheet {
+        frame_rows: Option<u32>,
+        frame_cols: Option<u32>,
+    },
+}
+
 /// Render a strict micro-contrast checkerboard pixel canvas PNG at `(canvas_w, canvas_h)`.
 pub fn render_checkerboard_guide_png(
     canvas_w: u32,
@@ -1488,10 +1498,81 @@ pub fn render_checkerboard_guide_png(
     short_side_cells: u32,
     style: PixelGridStyle,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    render_spritesheet_checkerboard_guide_png(
+        canvas_w,
+        canvas_h,
+        short_side_cells,
+        style,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Render a micro-contrast checkerboard pixel canvas PNG, optionally adding subtle background-safe
+/// slot corner ticks for `frame_rows x frame_cols` sprite sheets and compositing a 3D pose guide.
+pub fn render_spritesheet_checkerboard_guide_png(
+    canvas_w: u32,
+    canvas_h: u32,
+    short_side_cells: u32,
+    style: PixelGridStyle,
+    frame_rows: Option<u32>,
+    frame_cols: Option<u32>,
+    pose_overlay: Option<&image::DynamicImage>,
+) -> Result<(Vec<u8>, u32, u32), String> {
     let (cols, rows, cuts_x, cuts_y) = compute_grid_axes(canvas_w, canvas_h, short_side_cells);
     let (even_rgb, odd_rgb) = style.palette_pair();
     let even_px = Rgba([even_rgb[0], even_rgb[1], even_rgb[2], 255]);
     let odd_px = Rgba([odd_rgb[0], odd_rgb[1], odd_rgb[2], 255]);
+
+    let mut cell_colors = vec![even_px; (cols * rows) as usize];
+    for gy in 0..rows {
+        for gx in 0..cols {
+            let px = if (gx + gy) % 2 == 0 { even_px } else { odd_px };
+            cell_colors[(gy * cols + gx) as usize] = px;
+        }
+    }
+
+    // Optional subtle 2-cell L-shaped slot corner ticks that remain strictly inside background
+    // color tolerances so `snap_guided_pixel_art` erases them automatically if left uncovered.
+    if let (Some(fr), Some(fc)) = (frame_rows, frame_cols) {
+        if fr >= 1 && fc >= 1 && cols >= fc * 8 && rows >= fr * 8 {
+            let tick_px = match style {
+                PixelGridStyle::Chroma => Rgba([176, 228, 187, 255]),
+                PixelGridStyle::Neutral => Rgba([212, 216, 223, 255]),
+            };
+            for sr in 0..fr {
+                let sy0 = (sr * rows) / fr;
+                let sy1 = (((sr + 1) * rows) / fr).saturating_sub(1);
+                for sc in 0..fc {
+                    let sx0 = (sc * cols) / fc;
+                    let sx1 = (((sc + 1) * cols) / fc).saturating_sub(1);
+                    if sx1 <= sx0 + 3 || sy1 <= sy0 + 3 {
+                        continue;
+                    }
+                    let ticks = [
+                        (sx0, sy0),
+                        (sx0 + 1, sy0),
+                        (sx0, sy0 + 1),
+                        (sx1, sy0),
+                        (sx1 - 1, sy0),
+                        (sx1, sy0 + 1),
+                        (sx0, sy1),
+                        (sx0 + 1, sy1),
+                        (sx0, sy1 - 1),
+                        (sx1, sy1),
+                        (sx1 - 1, sy1),
+                        (sx1, sy1 - 1),
+                    ];
+                    for (tx, ty) in ticks {
+                        if tx < cols && ty < rows {
+                            cell_colors[(ty * cols + tx) as usize] = tick_px;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut img = RgbaImage::new(canvas_w, canvas_h);
     for gy in 0..rows {
@@ -1500,10 +1581,35 @@ pub fn render_checkerboard_guide_png(
         for gx in 0..cols {
             let x0 = cuts_x[gx as usize];
             let x1 = cuts_x[gx as usize + 1].min(canvas_w);
-            let px = if (gx + gy) % 2 == 0 { even_px } else { odd_px };
+            let px = cell_colors[(gy * cols + gx) as usize];
             for y in y0..y1 {
                 for x in x0..x1 {
                     img.put_pixel(x, y, px);
+                }
+            }
+        }
+    }
+
+    // Optional 3D pose stick-figure overlay on top of the checkerboard canvas
+    if let Some(pose) = pose_overlay {
+        let resized_pose = if pose.width() == canvas_w && pose.height() == canvas_h {
+            pose.to_rgba8()
+        } else {
+            pose.resize_exact(canvas_w, canvas_h, image::imageops::FilterType::Triangle)
+                .to_rgba8()
+        };
+        for y in 0..canvas_h {
+            for x in 0..canvas_w {
+                let sp = *resized_pose.get_pixel(x, y);
+                let sa = sp[3] as u32;
+                let is_white_bg = sp[0] >= 242 && sp[1] >= 242 && sp[2] >= 242;
+                if sa >= 40 && !is_white_bg {
+                    let dp = *img.get_pixel(x, y);
+                    let inv = 255 - sa;
+                    let r = ((sp[0] as u32 * sa + dp[0] as u32 * inv + 127) / 255) as u8;
+                    let g = ((sp[1] as u32 * sa + dp[1] as u32 * inv + 127) / 255) as u8;
+                    let b = ((sp[2] as u32 * sa + dp[2] as u32 * inv + 127) / 255) as u8;
+                    img.put_pixel(x, y, Rgba([r, g, b, 255]));
                 }
             }
         }
@@ -1525,9 +1631,41 @@ pub fn build_checkerboard_guide_prompt_rules(
     is_tile_texture: bool,
     has_user_ref: bool,
 ) -> String {
+    let layout = if is_tile_texture {
+        PixelGuideLayout::TileTexture
+    } else {
+        PixelGuideLayout::SingleSubject
+    };
+    build_checkerboard_guide_prompt_rules_with_layout(cols, rows, style, layout, has_user_ref, false)
+}
+
+/// Build strict square-fill instructions with explicit layout mode (single subject, tile, or sprite sheet).
+pub fn build_checkerboard_guide_prompt_rules_with_layout(
+    cols: u32,
+    rows: u32,
+    style: PixelGridStyle,
+    layout: PixelGuideLayout,
+    has_user_ref: bool,
+    has_pose_overlay: bool,
+) -> String {
+    let is_sheet = matches!(layout, PixelGuideLayout::SpriteSheet { .. });
     let image_mapping = if has_user_ref {
+        if is_sheet && has_pose_overlay {
+            format!(
+                "MULTI-IMAGE ROLE ASSIGNMENT: Use the FIRST image strictly as the character identity, outfit, and palette reference. Paint all animation frames onto the exact {cols}x{rows} micro-contrast checkerboard pixel grid in the SECOND image, matching each cell's colored pose skeleton while replacing the skeleton completely with the finished pixel character."
+            )
+        } else if is_sheet {
+            format!(
+                "MULTI-IMAGE ROLE ASSIGNMENT: Use the FIRST image strictly as the character identity, outfit, and palette reference, and paint the multi-frame pixel-art sprite sheet onto the exact {cols}x{rows} micro-contrast checkerboard grid provided in the SECOND image."
+            )
+        } else {
+            format!(
+                "MULTI-IMAGE ROLE ASSIGNMENT: Use the FIRST image as the subject, palette, and silhouette reference, and paint the final pixel-art sprite onto the exact {cols}x{rows} micro-contrast checkerboard grid provided in the SECOND image."
+            )
+        }
+    } else if is_sheet && has_pose_overlay {
         format!(
-            "MULTI-IMAGE ROLE ASSIGNMENT: Use the FIRST image as the subject, palette, and silhouette reference, and paint the final pixel-art sprite onto the exact {cols}x{rows} micro-contrast checkerboard grid provided in the SECOND image."
+            "GRID CANVAS & POSE GUIDE ASSIGNMENT: The attached reference image is an exact {cols}x{rows} micro-contrast checkerboard pixel grid overlaid with per-cell pose skeletons. Paint each pixel-art character frame by filling grid squares over its pose skeleton, replacing the stick-figure lines completely."
         )
     } else {
         format!(
@@ -1546,22 +1684,32 @@ pub fn build_checkerboard_guide_prompt_rules(
         "STRICT {cols}x{rows} PIXEL CELL & LIMITED PALETTE DISCIPLINE: Every drawn square in this {cols}x{rows} grid represents ONE single logical pixel and MUST be filled edge-to-edge with ONE flat solid color. Use a crisp hand-crafted pixel-art palette ({palette_target} distinct colors total, 2-to-4 flat cel-shaded steps per material, zero smooth airbrush gradients, zero noisy per-cell color drift). NEVER subdivide any grid square into smaller micro-pixels or sub-pixel facial details (ZERO mixels), NEVER blur or anti-alias across square boundaries, and snap 1-cell dark contours strictly onto whole squares of this grid."
     );
 
-    let bg_rule = if is_tile_texture {
-        format!(
+    let backdrop_desc = match style {
+        PixelGridStyle::Neutral => "soft light-gray micro-checkerboard (#F0F2F6 / #DADEE4)",
+        PixelGridStyle::Chroma => "soft pastel-mint micro-checkerboard (#D6F8DC / #BAEAC3)",
+    };
+
+    let bg_rule = match layout {
+        PixelGuideLayout::TileTexture => format!(
             "CRITICAL TILE COVERAGE RULE: Fill ALL {cols}x{rows} grid squares edge-to-edge as a seamless four-way repeating orthographic pixel-art surface texture with flat ambient lighting and no leftover empty backdrop."
-        )
-    } else {
-        let backdrop_desc = match style {
-            PixelGridStyle::Neutral => {
-                "soft light-gray micro-checkerboard (#F0F2F6 / #DADEE4)"
-            }
-            PixelGridStyle::Chroma => {
-                "soft pastel-mint micro-checkerboard (#D6F8DC / #BAEAC3)"
-            }
-        };
-        format!(
+        ),
+        PixelGuideLayout::SpriteSheet {
+            frame_rows: Some(fr),
+            frame_cols: Some(fc),
+        } if fr >= 1 && fc >= 1 => {
+            let slot_w = (cols / fc.max(1)).max(8);
+            let slot_h = (rows / fr.max(1)).max(8);
+            format!(
+                "SPRITE SHEET {fr}x{fc} FRAME GRID & CLEAN CHECKERBOARD BACKDROP: Partition this {cols}x{rows} pixel grid evenly into {fr} rows by {fc} columns of animation slots (~{slot_w}x{slot_h} pixel squares per frame). Center ONE complete character animation frame inside each slot with consistent pixel character height, palette, and foot baseline across all {total} frames, keeping at least a 2-square untouched safety margin inside every slot so adjacent frames NEVER touch, overlap, or clip. Leave ALL unused background squares around and between frames completely untouched as the clean {backdrop_desc} canvas pattern (NEVER draw visible grid divider lines, box borders, frame numbers, ground shadows, or floor planes).",
+                total = fr * fc
+            )
+        }
+        PixelGuideLayout::SpriteSheet { .. } => format!(
+            "SPRITE SHEET MULTI-FRAME SPACING & CLEAN CHECKERBOARD BACKDROP: Arrange all animation frames in clean uniform rows and columns on this {cols}x{rows} pixel grid with identical character pixel height, palette, and foot baseline across every frame. Keep at least a 2-to-3 square untouched gap between frames and around outer canvas edges so frames NEVER touch, overlap, or get clipped. Leave ALL unused background squares between and around frames completely untouched as the clean {backdrop_desc} canvas pattern (NEVER draw visible grid divider lines, frame boxes, text labels, ground shadows, or floor planes)."
+        ),
+        PixelGuideLayout::SingleSubject => format!(
             "MAXIMIZE SUBJECT SCALE (FILL 85%-92% OF GRID) & CLEAN CHECKERBOARD BACKDROP: Scale the subject boldly to fill 85%-92% of the {cols}x{rows} canvas height/width so every pixel cell counts, leaving ONLY a minimal 1-to-2 square safety margin near the outer frame edges (never draw a tiny shrunken subject floating in huge empty space). Leave ALL unused background squares completely untouched as the clean {backdrop_desc} canvas pattern (zero cast ground shadow, zero vignette, zero floor plane, zero drawn wireframes or extra border lines)."
-        )
+        ),
     };
 
     format!("{image_mapping}\n\n{cell_rule}\n\n{bg_rule}")
@@ -1645,54 +1793,191 @@ fn median_rgb_or(samples: &[[u8; 3]], fallback: [u8; 3]) -> [u8; 3] {
     [rs[mid], gs[mid], bs[mid]]
 }
 
+#[derive(Clone, Copy)]
+struct CalibratedGridBg {
+    bg_even: [u8; 3],
+    bg_odd: [u8; 3],
+    bg_light: [u8; 3],
+    bg_dark: [u8; 3],
+    parity_reliable: bool,
+    has_tone_step: bool,
+}
+
+fn calibrate_guided_bg_pair(
+    native: &RgbaImage,
+    cols: u32,
+    rows: u32,
+    style: PixelGridStyle,
+) -> CalibratedGridBg {
+    let (ideal_even, ideal_odd) = style.palette_pair();
+    let (ideal_light, ideal_dark) = if rgb_luma(ideal_even) >= rgb_luma(ideal_odd) {
+        (ideal_even, ideal_odd)
+    } else {
+        (ideal_odd, ideal_even)
+    };
+
+    let collect_ring = |max_ring: u32| -> (Vec<[u8; 3]>, Vec<[u8; 3]>, Vec<[u8; 3]>) {
+        let mut evens = Vec::new();
+        let mut odds = Vec::new();
+        let mut all = Vec::new();
+        for gy in 0..rows {
+            for gx in 0..cols {
+                let dist_edge = gx
+                    .min(cols.saturating_sub(1 + gx))
+                    .min(gy.min(rows.saturating_sub(1 + gy)));
+                if dist_edge > max_ring {
+                    continue;
+                }
+                let p = *native.get_pixel(gx, gy);
+                if p[3] == 0 {
+                    continue;
+                }
+                let rgb = [p[0], p[1], p[2]];
+                let matches_cand = match style {
+                    PixelGridStyle::Chroma => {
+                        let gd = rgb[1] as i32 - rgb[0].max(rgb[2]) as i32;
+                        rgb[1] >= 145 && gd >= 6 && rgb_chroma(rgb) <= 80
+                    }
+                    PixelGridStyle::Neutral => rgb_chroma(rgb) <= 26 && rgb_luma(rgb) >= 180,
+                };
+                if matches_cand {
+                    all.push(rgb);
+                    if (gx + gy) % 2 == 0 {
+                        evens.push(rgb);
+                    } else {
+                        odds.push(rgb);
+                    }
+                }
+            }
+        }
+        (evens, odds, all)
+    };
+
+    let (mut even_samples, mut odd_samples, mut all_samples) = collect_ring(0);
+    if all_samples.len() < 12 && cols >= 6 && rows >= 6 {
+        let (e2, o2, a2) = collect_ring(1);
+        if a2.len() > all_samples.len() {
+            even_samples = e2;
+            odd_samples = o2;
+            all_samples = a2;
+        }
+    }
+
+    let (bg_light, bg_dark) = if all_samples.len() >= 6 {
+        all_samples.sort_by_key(|c| std::cmp::Reverse(rgb_luma(*c)));
+        let half = all_samples.len() / 2;
+        let light = median_rgb_or(&all_samples[..half], ideal_light);
+        let dark = median_rgb_or(&all_samples[half..], ideal_dark);
+        (light, dark)
+    } else {
+        (ideal_light, ideal_dark)
+    };
+
+    let even_med = median_rgb_or(&even_samples, ideal_even);
+    let odd_med = median_rgb_or(&odd_samples, ideal_odd);
+    let parity_step = rgb_l1(even_med, odd_med);
+    let tone_step = rgb_l1(bg_light, bg_dark);
+    let parity_reliable = even_samples.len() >= 4
+        && odd_samples.len() >= 4
+        && parity_step >= 14
+        && parity_step * 4 >= tone_step * 3;
+
+    let (bg_even, bg_odd) = if parity_reliable {
+        (even_med, odd_med)
+    } else {
+        (bg_light, bg_dark)
+    };
+
+    CalibratedGridBg {
+        bg_even,
+        bg_odd,
+        bg_light,
+        bg_dark,
+        parity_reliable,
+        has_tone_step: tone_step >= 12,
+    }
+}
+
 fn is_guided_bg_cell(
     rgb: [u8; 3],
     parity_even: bool,
     style: PixelGridStyle,
-    bg_even: [u8; 3],
-    bg_odd: [u8; 3],
-    has_parity_step: bool,
+    cal: &CalibratedGridBg,
 ) -> bool {
-    let target_bg = if parity_even { bg_even } else { bg_odd };
+    let target_bg = if parity_even {
+        cal.bg_even
+    } else {
+        cal.bg_odd
+    };
     let dist_parity = rgb_l1(rgb, target_bg);
-    let dist_any = dist_parity.min(rgb_l1(rgb, if parity_even { bg_odd } else { bg_even }));
+    let dist_any = rgb_l1(rgb, cal.bg_light)
+        .min(rgb_l1(rgb, cal.bg_dark))
+        .min(dist_parity);
     match style {
         PixelGridStyle::Chroma => {
             let green_dom = rgb[1] as i32 - rgb[0].max(rgb[2]) as i32;
-            rgb[1] >= 135
-                && green_dom >= 8
-                && (dist_parity <= 64 || (dist_any <= 38 && green_dom >= 16))
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            let ch = rgb_chroma(rgb);
+            if rgb[1] < 135 || min_c < 112 || ch > 84 {
+                return false;
+            }
+            if cal.parity_reliable && green_dom >= 8 && dist_parity <= 66 {
+                return true;
+            }
+            if green_dom >= 10 && dist_any <= 48 {
+                return true;
+            }
+            // Catch mildly desaturated / warm-cast mint checkerboard cells on border flood
+            rgb[1] >= 185
+                && min_c >= 155
+                && ch <= 42
+                && green_dom >= 4
+                && rgb[1] >= rgb[2].saturating_add(4)
+                && dist_any <= 44
         }
         PixelGridStyle::Neutral => {
             let ch = rgb_chroma(rgb);
             let lu = rgb_luma(rgb);
-            if ch > 22 || lu < 185 {
+            if ch > 24 || lu < 180 {
                 return false;
             }
-            if has_parity_step {
-                dist_parity <= 24
+            if cal.parity_reliable {
+                // Allow tight phase-free fallback (`dist_any <= 18`) when grid shifts by 1 cell,
+                // while keeping #FFFFFF (L1=37 from #F0F2F6) strictly protected.
+                dist_parity <= 26 || dist_any <= 18
             } else {
-                dist_any <= 20
+                dist_any <= 24
             }
         }
     }
 }
 
-fn is_enclosed_chroma_pocket_cell(
+fn is_enclosed_pocket_candidate_cell(
     rgb: [u8; 3],
-    parity_even: bool,
-    bg_even: [u8; 3],
-    bg_odd: [u8; 3],
+    style: PixelGridStyle,
+    cal: &CalibratedGridBg,
 ) -> bool {
-    let green_dom = rgb[1] as i32 - rgb[0].max(rgb[2]) as i32;
-    if rgb[1] < 195 || rgb[0] < 158 || rgb[2] < 162 || green_dom < 12 {
-        return false;
+    let dist_any = rgb_l1(rgb, cal.bg_light).min(rgb_l1(rgb, cal.bg_dark));
+    match style {
+        PixelGridStyle::Chroma => {
+            let green_dom = rgb[1] as i32 - rgb[0].max(rgb[2]) as i32;
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            let ch = rgb_chroma(rgb);
+            if rgb[1] < 182 || min_c < 146 || ch > 76 {
+                return false;
+            }
+            (green_dom >= 10 && dist_any <= 48)
+                || (green_dom >= 4
+                    && ch <= 38
+                    && rgb[1] >= rgb[2].saturating_add(4)
+                    && dist_any <= 42)
+        }
+        PixelGridStyle::Neutral => {
+            let ch = rgb_chroma(rgb);
+            let lu = rgb_luma(rgb);
+            ch <= 22 && lu >= 182 && dist_any <= 22
+        }
     }
-    let target_bg = if parity_even { bg_even } else { bg_odd };
-    let other_bg = if parity_even { bg_odd } else { bg_even };
-    let dist_parity = rgb_l1(rgb, target_bg);
-    let dist_any = dist_parity.min(rgb_l1(rgb, other_bg));
-    dist_parity <= 44 || dist_any <= 32
 }
 
 #[inline]
@@ -2071,39 +2356,7 @@ pub fn snap_guided_pixel_art(
 
     // 3. Corner-calibrated perimeter parity flood-fill cutout (preserves interior whites & highlights)
     if auto_cutout && !is_tile_texture {
-        let (ideal_even, ideal_odd) = style.palette_pair();
-        let mut even_samples: Vec<[u8; 3]> = Vec::new();
-        let mut odd_samples: Vec<[u8; 3]> = Vec::new();
-
-        for gy in 0..rows {
-            for gx in 0..cols {
-                if gx > 0 && gx + 1 < cols && gy > 0 && gy + 1 < rows {
-                    continue;
-                }
-                let p = *native.get_pixel(gx, gy);
-                if p[3] == 0 {
-                    continue;
-                }
-                let rgb = [p[0], p[1], p[2]];
-                let matches_cand = match style {
-                    PixelGridStyle::Chroma => {
-                        rgb[1] >= 145 && (rgb[1] as i32 - rgb[0].max(rgb[2]) as i32) >= 8
-                    }
-                    PixelGridStyle::Neutral => rgb_chroma(rgb) <= 26 && rgb_luma(rgb) >= 185,
-                };
-                if matches_cand {
-                    if (gx + gy) % 2 == 0 {
-                        even_samples.push(rgb);
-                    } else {
-                        odd_samples.push(rgb);
-                    }
-                }
-            }
-        }
-
-        let bg_even = median_rgb_or(&even_samples, ideal_even);
-        let bg_odd = median_rgb_or(&odd_samples, ideal_odd);
-        let has_parity_step = rgb_l1(bg_even, bg_odd) > 12;
+        let cal = calibrate_guided_bg_pair(&native, cols, rows, style);
 
         let mut visited = vec![false; (cols * rows) as usize];
         let mut queue = std::collections::VecDeque::new();
@@ -2116,14 +2369,7 @@ pub fn snap_guided_pixel_art(
                 let idx = (gy * cols + gx) as usize;
                 let p = *native.get_pixel(gx, gy);
                 if p[3] == 0
-                    || is_guided_bg_cell(
-                        [p[0], p[1], p[2]],
-                        (gx + gy) % 2 == 0,
-                        style,
-                        bg_even,
-                        bg_odd,
-                        has_parity_step,
-                    )
+                    || is_guided_bg_cell([p[0], p[1], p[2]], (gx + gy) % 2 == 0, style, &cal)
                 {
                     visited[idx] = true;
                     queue.push_back((gx, gy));
@@ -2149,14 +2395,7 @@ pub fn snap_guided_pixel_art(
                 }
                 let np = *native.get_pixel(nx, ny);
                 if np[3] == 0
-                    || is_guided_bg_cell(
-                        [np[0], np[1], np[2]],
-                        (nx + ny) % 2 == 0,
-                        style,
-                        bg_even,
-                        bg_odd,
-                        has_parity_step,
-                    )
+                    || is_guided_bg_cell([np[0], np[1], np[2]], (nx + ny) % 2 == 0, style, &cal)
                 {
                     visited[nidx] = true;
                     queue.push_back((nx, ny));
@@ -2164,9 +2403,56 @@ pub fn snap_guided_pixel_art(
             }
         }
 
-        // 3b. Penetrate closed 1px contours to clear trapped interior pastel-mint holes (Chroma mode)
+        // 3a-post. Strip 1-cell warm/cool glow-contaminated mint spurs jutting into transparent space
         if style == PixelGridStyle::Chroma {
-            let max_pocket_area = ((cols * rows) / 8).max(4) as usize;
+            let mut fringe_clear = Vec::new();
+            for gy in 0..rows {
+                for gx in 0..cols {
+                    let p = *native.get_pixel(gx, gy);
+                    if p[3] == 0 {
+                        continue;
+                    }
+                    let mut trans_nbs = 0u32;
+                    let nbs = [
+                        (gx.wrapping_sub(1), gy, gx > 0),
+                        (gx + 1, gy, gx + 1 < cols),
+                        (gx, gy.wrapping_sub(1), gy > 0),
+                        (gx, gy + 1, gy + 1 < rows),
+                    ];
+                    for (nx, ny, ok) in nbs {
+                        if !ok || native.get_pixel(nx, ny)[3] == 0 {
+                            trans_nbs += 1;
+                        }
+                    }
+                    if trans_nbs >= 2 {
+                        let rgb = [p[0], p[1], p[2]];
+                        let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+                        let ch = rgb_chroma(rgb);
+                        let dist_any =
+                            rgb_l1(rgb, cal.bg_light).min(rgb_l1(rgb, cal.bg_dark));
+                        if rgb[1] >= 188
+                            && min_c >= 162
+                            && ch <= 46
+                            && (rgb[1] as i32 + 2) >= rgb[0] as i32
+                            && rgb[1] >= rgb[2].saturating_add(12)
+                            && dist_any <= 56
+                        {
+                            fringe_clear.push((gx, gy));
+                        }
+                    }
+                }
+            }
+            for (fx, fy) in fringe_clear {
+                visited[(fy * cols + fx) as usize] = true;
+                native.put_pixel(fx, fy, Rgba([0, 0, 0, 0]));
+            }
+        }
+
+        // 3b. Penetrate closed contours to clear trapped interior checkerboard holes
+        //     - Chroma: removes small pastel-mint pockets AND any size alternating dual-mint pockets
+        //     - Neutral: removes interior pockets (>= 4 cells) verified by alternating checkerboard step edges
+        if style == PixelGridStyle::Chroma || cal.has_tone_step {
+            let max_unverified_pocket = ((cols * rows) / 6).max(8) as usize;
             let mut pocket_visited = visited;
             for gy in 1..rows.saturating_sub(1) {
                 for gx in 1..cols.saturating_sub(1) {
@@ -2176,12 +2462,7 @@ pub fn snap_guided_pixel_art(
                     }
                     let p = *native.get_pixel(gx, gy);
                     if p[3] == 0
-                        || !is_enclosed_chroma_pocket_cell(
-                            [p[0], p[1], p[2]],
-                            (gx + gy) % 2 == 0,
-                            bg_even,
-                            bg_odd,
-                        )
+                        || !is_enclosed_pocket_candidate_cell([p[0], p[1], p[2]], style, &cal)
                     {
                         continue;
                     }
@@ -2189,7 +2470,16 @@ pub fn snap_guided_pixel_art(
                     let mut pqueue = std::collections::VecDeque::new();
                     pocket_visited[idx] = true;
                     pqueue.push_back((gx, gy));
+                    let mut has_light = false;
+                    let mut has_dark = false;
                     while let Some((cx, cy)) = pqueue.pop_front() {
+                        let cp = *native.get_pixel(cx, cy);
+                        let crgb = [cp[0], cp[1], cp[2]];
+                        if rgb_l1(crgb, cal.bg_light) <= rgb_l1(crgb, cal.bg_dark) {
+                            has_light = true;
+                        } else {
+                            has_dark = true;
+                        }
                         comp.push((cx, cy));
                         let cbs = [
                             (cx.wrapping_sub(1), cy, cx > 0),
@@ -2207,11 +2497,10 @@ pub fn snap_guided_pixel_art(
                             }
                             let np = *native.get_pixel(nx, ny);
                             if np[3] > 0
-                                && is_enclosed_chroma_pocket_cell(
+                                && is_enclosed_pocket_candidate_cell(
                                     [np[0], np[1], np[2]],
-                                    (nx + ny) % 2 == 0,
-                                    bg_even,
-                                    bg_odd,
+                                    style,
+                                    &cal,
                                 )
                             {
                                 pocket_visited[nidx] = true;
@@ -2219,7 +2508,39 @@ pub fn snap_guided_pixel_art(
                             }
                         }
                     }
-                    if comp.len() <= max_pocket_area {
+
+                    let should_clear = match style {
+                        PixelGridStyle::Chroma => {
+                            comp.len() <= max_unverified_pocket
+                                || (cal.has_tone_step && comp.len() >= 4 && has_light && has_dark)
+                        }
+                        PixelGridStyle::Neutral => {
+                            if !cal.has_tone_step || comp.len() < 4 || !(has_light && has_dark) {
+                                false
+                            } else {
+                                let comp_set: std::collections::HashSet<(u32, u32)> =
+                                    comp.iter().copied().collect();
+                                let mut internal_edges = 0usize;
+                                let mut step_edges = 0usize;
+                                for &(cx, cy) in &comp {
+                                    let c0 = *native.get_pixel(cx, cy);
+                                    let rgb0 = [c0[0], c0[1], c0[2]];
+                                    for (nx, ny) in [(cx + 1, cy), (cx, cy + 1)] {
+                                        if comp_set.contains(&(nx, ny)) {
+                                            internal_edges += 1;
+                                            let c1 = *native.get_pixel(nx, ny);
+                                            if rgb_l1(rgb0, [c1[0], c1[1], c1[2]]) >= 10 {
+                                                step_edges += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                internal_edges >= 2 && step_edges * 3 >= internal_edges
+                            }
+                        }
+                    };
+
+                    if should_clear {
                         for (cx, cy) in comp {
                             native.put_pixel(cx, cy, Rgba([0, 0, 0, 0]));
                         }
@@ -2859,5 +3180,227 @@ mod tests {
             "Expected <= 16 quantized colors, got {}",
             unique_colors.len()
         );
+    }
+
+    #[test]
+    fn guided_cutout_handles_shifted_parity_glow_fringe_and_neutral_pockets() {
+        let cell = 8u32;
+        let paint_cell = |img: &mut RgbaImage, gx: u32, gy: u32, rgb: [u8; 3]| {
+            for dy in 0..cell {
+                for dx in 0..cell {
+                    img.put_pixel(
+                        gx * cell + dx,
+                        gy * cell + dy,
+                        Rgba([rgb[0], rgb[1], rgb[2], 255]),
+                    );
+                }
+            }
+        };
+
+        // --- Part A: Chroma with right-half 1-cell parity shift, warm glow spur, desaturated pocket ---
+        let mut chroma_canvas = RgbaImage::new(32 * cell, 32 * cell);
+        let (ce, co) = PixelGridStyle::Chroma.palette_pair();
+        for gy in 0..32u32 {
+            for gx in 0..32u32 {
+                // Deliberately flip checkerboard phase on gx >= 16 to simulate AI 1-cell phase drift!
+                let parity_even = if gx < 16 {
+                    (gx + gy) % 2 == 0
+                } else {
+                    (gx + gy) % 2 == 1
+                };
+                paint_cell(&mut chroma_canvas, gx, gy, if parity_even { ce } else { co });
+            }
+        }
+        // Sprite box at gx=10..22, gy=10..22
+        for gy in 10..22u32 {
+            for gx in 10..22u32 {
+                let outline = gx == 10 || gx == 21 || gy == 10 || gy == 21;
+                paint_cell(
+                    &mut chroma_canvas,
+                    gx,
+                    gy,
+                    if outline { [28, 22, 32] } else { [210, 72, 36] },
+                );
+            }
+        }
+        // Warm flame tip (must stay opaque, matching 417c8b [253, 227, 102])
+        paint_cell(&mut chroma_canvas, 15, 9, [253, 227, 102]);
+        // Warm-contaminated mint spur on outer edge (matching be5326 [220, 222, 200])
+        paint_cell(&mut chroma_canvas, 9, 15, [220, 222, 200]);
+        // Enclosed desaturated mint pocket inside dark outline (matching 036b88 [205, 221, 216])
+        for gy in 13..16 {
+            for gx in 13..16 {
+                let ring = gx == 13 || gx == 15 || gy == 13 || gy == 15;
+                paint_cell(
+                    &mut chroma_canvas,
+                    gx,
+                    gy,
+                    if ring { [20, 20, 26] } else { [205, 221, 216] },
+                );
+            }
+        }
+
+        let (_up_c, nat_c, _, _) = snap_guided_pixel_art(
+            &chroma_canvas,
+            32,
+            PixelGridStyle::Chroma,
+            true,
+            false,
+            Some(0),
+        );
+        assert_eq!(nat_c.get_pixel(0, 0)[3], 0, "Left normal parity cleared");
+        assert_eq!(
+            nat_c.get_pixel(31, 0)[3],
+            0,
+            "Right shifted-parity checkerboard must also be cleared"
+        );
+        assert_eq!(
+            nat_c.get_pixel(9, 15)[3],
+            0,
+            "Warm-contaminated mint spur [220,222,200] must be stripped"
+        );
+        assert_eq!(
+            nat_c.get_pixel(14, 14)[3],
+            0,
+            "Desaturated mint pocket [205,221,216] must be cleared"
+        );
+        assert_eq!(
+            nat_c.get_pixel(15, 9)[3],
+            255,
+            "Warm yellow flame tip [253,227,102] must remain 100% opaque"
+        );
+
+        // --- Part B: Neutral with 1-cell shifted border + alternating enclosed pocket vs white eye ---
+        let mut neut_canvas = RgbaImage::new(32 * cell, 32 * cell);
+        let (ne, no) = PixelGridStyle::Neutral.palette_pair();
+        for gy in 0..32u32 {
+            for gx in 0..32u32 {
+                let parity_even = if gy < 16 {
+                    (gx + gy) % 2 == 0
+                } else {
+                    (gx + gy) % 2 == 1
+                };
+                paint_cell(&mut neut_canvas, gx, gy, if parity_even { ne } else { no });
+            }
+        }
+        // Character torso gx=8..24, gy=8..26
+        for gy in 8..26u32 {
+            for gx in 8..24u32 {
+                let outline = gx == 8 || gx == 23 || gy == 8 || gy == 25;
+                paint_cell(
+                    &mut neut_canvas,
+                    gx,
+                    gy,
+                    if outline { [22, 24, 30] } else { [70, 92, 148] },
+                );
+            }
+        }
+        // Pure white 2x2 eye highlight at gx=11..13, gy=11..13 (must NOT be removed!)
+        for gy in 11..13 {
+            for gx in 11..13 {
+                paint_cell(&mut neut_canvas, gx, gy, [255, 255, 255]);
+            }
+        }
+        // Enclosed 3x3 alternating neutral checkerboard gap between legs (gx=15..20, gy=18..23)
+        for gy in 17..24 {
+            for gx in 14..21 {
+                let ring = gx == 14 || gx == 20 || gy == 17 || gy == 23;
+                if ring {
+                    paint_cell(&mut neut_canvas, gx, gy, [22, 24, 30]);
+                } else {
+                    let c = if (gx + gy) % 2 == 0 { ne } else { no };
+                    paint_cell(&mut neut_canvas, gx, gy, c);
+                }
+            }
+        }
+
+        let (_up_n, nat_n, _, _) = snap_guided_pixel_art(
+            &neut_canvas,
+            32,
+            PixelGridStyle::Neutral,
+            true,
+            false,
+            Some(0),
+        );
+        assert_eq!(nat_n.get_pixel(0, 31)[3], 0, "Shifted neutral border cleared");
+        assert_eq!(
+            nat_n.get_pixel(17, 20)[3],
+            0,
+            "Enclosed alternating Neutral checkerboard pocket between legs must be cleared"
+        );
+        assert_eq!(
+            nat_n.get_pixel(11, 11)[3],
+            255,
+            "Interior #FFFFFF white eye must stay 100% opaque"
+        );
+    }
+
+    #[test]
+    fn spritesheet_checkerboard_guide_ticks_and_rules_erase_cleanly() {
+        let (png_bytes, cols, rows) = render_spritesheet_checkerboard_guide_png(
+            1536,
+            1024,
+            96,
+            PixelGridStyle::Chroma,
+            Some(2),
+            Some(4),
+            None,
+        )
+        .expect("render spritesheet guide");
+        assert_eq!((cols, rows), (144, 96));
+
+        let rules = build_checkerboard_guide_prompt_rules_with_layout(
+            cols,
+            rows,
+            PixelGridStyle::Chroma,
+            PixelGuideLayout::SpriteSheet {
+                frame_rows: Some(2),
+                frame_cols: Some(4),
+            },
+            true,
+            false,
+        );
+        assert!(rules.contains("SPRITE SHEET 2x4 FRAME GRID"));
+        assert!(!rules.contains("FILL 85%-92%"));
+
+        // Paint a dummy pixel character inside each of the 8 slots while leaving all slot corner ticks exposed
+        let mut sheet = image::load_from_memory(&png_bytes)
+            .expect("decode guide")
+            .to_rgba8();
+        let (_, _, cuts_x, cuts_y) = compute_grid_axes(1536, 1024, 96);
+        for sr in 0..2u32 {
+            for sc in 0..4u32 {
+                let cx = sc * 36 + 18;
+                let cy = sr * 48 + 24;
+                for gy in (cy - 6)..(cy + 6) {
+                    for gx in (cx - 4)..(cx + 4) {
+                        for y in cuts_y[gy as usize]..cuts_y[gy as usize + 1] {
+                            for x in cuts_x[gx as usize]..cuts_x[gx as usize + 1] {
+                                sheet.put_pixel(x, y, Rgba([220, 60, 50, 255]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (_snapped, native, _, _) = snap_guided_pixel_art(
+            &sheet,
+            96,
+            PixelGridStyle::Chroma,
+            true,
+            false,
+            Some(16),
+        );
+        // Slot corner ticks (e.g. (0,0), (36,0), (35,47)) must be 100% erased as background
+        assert_eq!(native.get_pixel(0, 0)[3], 0);
+        assert_eq!(native.get_pixel(36, 0)[3], 0);
+        assert_eq!(native.get_pixel(35, 47)[3], 0);
+        // Dummy character cores in all 8 slots stay opaque
+        for sr in 0..2u32 {
+            for sc in 0..4u32 {
+                assert_eq!(native.get_pixel(sc * 36 + 18, sr * 48 + 24)[3], 255);
+            }
+        }
     }
 }

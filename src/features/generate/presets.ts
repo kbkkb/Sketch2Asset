@@ -150,6 +150,12 @@ export const NEGATIVE_GUARDRAILS: NegativeGuardrail[] = [
     zh: '禁景深模糊/噪点',
     en: 'No Depth Blur / Noise',
     negRule: 'depth of field blur, bokeh, motion blur, jpeg artifacts, muddy gradients'
+  },
+  {
+    id: 'no_checkerboard',
+    zh: '禁假透明棋盘底',
+    en: 'No Fake Checkerboard',
+    negRule: 'fake transparency checkerboard, gray-and-white checkered grid background'
   }
 ];
 

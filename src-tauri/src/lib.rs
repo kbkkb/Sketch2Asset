@@ -227,6 +227,8 @@ pub fn run() {
             commands::reveal_in_explorer,
             commands::export_config_bundle,
             commands::import_config_bundle,
+            commands::save_config_bundle_dialog,
+            commands::pick_and_import_config_bundle,
             commands::list_matting_models,
             commands::download_matting_model,
             commands::delete_matting_model,

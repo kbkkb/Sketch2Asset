@@ -312,7 +312,7 @@ const zhCN = {
   studio_matting_choke: '边缘内缩 (Choke)',
   studio_matting_run: '一键 AI 深度抠图',
   studio_matting_running: 'AI 抠图推理中...',
-  studio_matting_solid_btn: '纯色背景极速快抠',
+  studio_matting_solid_btn: '纯色 / 棋盘快抠',
   studio_matting_dual_btn: '双底差分真半透精抠 (玻璃/火焰/白发)',
   studio_matting_dual_running: 'AI 生成对照黑底并解算真半透 Alpha...',
   studio_matting_dual_tip: '调用当前生图模型生成互补纯黑/纯白参考底板，通过 Smith-Blinn 闭式三角测量物理求解 100% 真实半透明度与零白边前景',
@@ -494,7 +494,8 @@ const zhCN = {
   asset_send_to_spritesheet: '送入序列帧切帧器',
   studio_load_to_canvas: '载入工作台画布',
   studio_backdrop_tip: '切换画布底色以检视白边/黑边',
-  studio_solid_cutout_tip: '对纯白/纯色背景进行连通域极速抠图 + 3px 边缘颜色反解',
+  studio_solid_cutout_tip:
+    '自动识别纯色底或双色交替棋盘格底进行极速抠图（像素画自动保持 100% 硬边缘，插画执行 3px 去白边）',
 
   // AI Agent Hub (MCP & Skill)
   settings_tab_agents: 'AI Agent 互联',
@@ -846,7 +847,7 @@ const en: typeof zhCN = {
   studio_matting_choke: 'Edge Choke (px)',
   studio_matting_run: 'Run AI Matting',
   studio_matting_running: 'Running AI Matting...',
-  studio_matting_solid_btn: 'Quick Solid-BG Cutout',
+  studio_matting_solid_btn: 'Solid / Checker Cutout',
   studio_matting_dual_btn: 'Dual-Plate True Alpha (Glass/VFX/Hair)',
   studio_matting_dual_running: 'Synthesizing Dark Plate & Solving Alpha...',
   studio_matting_dual_tip: 'Generates a complementary black/white reference plate via your active AI model and solves Smith-Blinn closed-form triangulation for 100% true translucency & zero halo',
@@ -1028,7 +1029,8 @@ const en: typeof zhCN = {
   asset_send_to_spritesheet: 'Open in Sprite Slicer',
   studio_load_to_canvas: 'Load into Canvas',
   studio_backdrop_tip: 'Switch canvas backdrop to inspect white/dark fringes',
-  studio_solid_cutout_tip: 'Fast flood-fill cutout for solid backgrounds + 3px edge color unmixing',
+  studio_solid_cutout_tip:
+    'Auto-detects solid or alternating two-tone checkerboard backdrops (preserves crisp binary pixel-art edges or 3px unmixing on smooth art)',
 
   // AI Agent Hub (MCP & Skill)
   settings_tab_agents: 'AI Agent Hub',

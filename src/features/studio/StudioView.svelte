@@ -1436,8 +1436,8 @@
     appStore.toast(
       'ok',
       i18n.locale === 'en'
-        ? 'Solid background removed with 3px edge color unmixing'
-        : '纯色背景已剔除，并完成 3px 边缘反解去白边'
+        ? 'Solid / checkerboard backdrop removed cleanly'
+        : '纯色 / 棋盘背景已剔除（像素硬边已自动保留）'
     );
   }
 

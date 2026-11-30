@@ -721,6 +721,38 @@ function extractCellsByConnectedIslands(
  * 3. 脚底重心对齐 (Bottom-Center Pivot Align)
  * 4. 全序列自适应安全画布防裁断（确保长刀挥砍、高举过顶 100% 零出界、零截断）
  */
+function isCanvasPreCutout(cv: HTMLCanvasElement): boolean {
+  const w = cv.width;
+  const h = cv.height;
+  if (w < 4 || h < 4) return false;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return false;
+  const d = ctx.getImageData(0, 0, w, h).data;
+  let borderTotal = 0;
+  let borderTrans = 0;
+  for (let x = 0; x < w; x++) {
+    borderTotal += 2;
+    if ((d[x * 4 + 3] ?? 255) < 16) borderTrans++;
+    if ((d[((h - 1) * w + x) * 4 + 3] ?? 255) < 16) borderTrans++;
+  }
+  for (let y = 1; y < h - 1; y++) {
+    borderTotal += 2;
+    if ((d[(y * w) * 4 + 3] ?? 255) < 16) borderTrans++;
+    if ((d[(y * w + w - 1) * 4 + 3] ?? 255) < 16) borderTrans++;
+  }
+  if (borderTotal === 0 || borderTrans < borderTotal * 0.85) return false;
+  let sampleTotal = 0;
+  let sampleTrans = 0;
+  const step = Math.max(1, Math.floor(Math.min(w, h) / 64));
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      sampleTotal++;
+      if ((d[(y * w + x) * 4 + 3] ?? 255) < 16) sampleTrans++;
+    }
+  }
+  return sampleTotal > 0 && sampleTrans >= sampleTotal * 0.12;
+}
+
 export function sliceAndAlignSpriteSheet(
   sourceCanvas: HTMLCanvasElement,
   opts: SpriteSheetProcessOptions
@@ -731,10 +763,9 @@ export function sliceAndAlignSpriteSheet(
   const useSmartIslands = opts.smartIslandSlice ?? true;
   const preventClipping = opts.preventClipping ?? true;
 
-  // 1. 严格由用户设定控制是否去背景：只有明确开启 removeBg 时，才执行纯色背景快抠
-  // 彻底避免未勾选去背景时隐式抠图导致刀光、高光剑气与特效被误抹除！
+  // 1. 严格由用户设定控制是否去背景：若源图已在后端完成棋盘/AI 透明去背则直接保留 Alpha，避免误伤内部白色高光
   let workingSheet = sourceCanvas;
-  if (opts.removeBg) {
+  if (opts.removeBg && !isCanvasPreCutout(sourceCanvas)) {
     workingSheet = removeSolidBackground(sourceCanvas, opts.bgTolerance ?? 34, true);
   }
 

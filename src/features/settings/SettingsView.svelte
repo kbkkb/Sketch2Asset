@@ -531,30 +531,62 @@
     customModelInput = '';
   }
 
+  let exportingBundle = $state(false);
+  let importingBundle = $state(false);
+
+  async function applyImportedSettings(
+    updated: Awaited<ReturnType<typeof api.importConfigBundle>>
+  ) {
+    appStore.applySettings(updated);
+    await Promise.all([appStore.refreshProjects(), loadProfileKey()]);
+    appStore.notifyAssetsChanged();
+    appStore.toast('ok', i18n.t('toast_config_imported'));
+  }
+
   async function handleExportBundle() {
+    if (exportingBundle) return;
+    exportingBundle = true;
     try {
-      const json = await api.exportConfigBundle();
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `sketch2asset_config_${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
+      const savedPath = await api.saveConfigBundleDialog();
+      if (!savedPath) return;
+      appStore.toast(
+        'ok',
+        i18n.locale === 'en'
+          ? `Configuration exported to: ${savedPath}`
+          : `配置已导出至：${savedPath}`
+      );
     } catch (e: any) {
       appStore.toast('err', e?.message ?? 'Failed to export config');
+    } finally {
+      exportingBundle = false;
+    }
+  }
+
+  async function handleTriggerImportBundle() {
+    if (importingBundle) return;
+    importingBundle = true;
+    try {
+      const updated = await api.pickAndImportConfigBundle();
+      if (!updated) return;
+      await applyImportedSettings(updated);
+    } catch (e: any) {
+      appStore.toast('err', e?.message ?? 'Failed to import config');
+    } finally {
+      importingBundle = false;
     }
   }
 
   async function handleImportBundle(file: File) {
+    if (importingBundle) return;
+    importingBundle = true;
     try {
       const text = await file.text();
       const updated = await api.importConfigBundle(text);
-      appStore.applySettings(updated);
-      await loadProfileKey();
-      appStore.toast('ok', i18n.t('toast_config_imported'));
+      await applyImportedSettings(updated);
     } catch (e: any) {
       appStore.toast('err', e?.message ?? 'Failed to import config');
+    } finally {
+      importingBundle = false;
     }
   }
 </script>
@@ -1639,16 +1671,18 @@
                   />
                   <button
                     type="button"
-                    onclick={() => importInputEl?.click()}
-                    class="flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-ink-2 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-fg hover:border-accent"
+                    disabled={importingBundle}
+                    onclick={handleTriggerImportBundle}
+                    class="flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-ink-2 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-fg hover:border-accent disabled:opacity-45"
                   >
                     <Upload size={14} />
                     <span>{i18n.t('bundle_import_btn')}</span>
                   </button>
                   <button
                     type="button"
+                    disabled={exportingBundle}
                     onclick={handleExportBundle}
-                    class="flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-ink-2 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-fg hover:border-accent"
+                    class="flex shrink-0 items-center gap-1.5 rounded-lg border border-line bg-ink-2 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-fg hover:border-accent disabled:opacity-45"
                   >
                     <Download size={14} />
                     <span>{i18n.t('bundle_export_btn')}</span>
@@ -1665,7 +1699,7 @@
                     <Info size={14} class="text-accent" />
                     <span>{i18n.t('about_app_title')}</span>
                     <span class="rounded-md bg-ink-2 px-2 py-0.5 font-mono text-[11px] font-bold text-accent">
-                      v{appStore.appVersion || '0.3.1'}
+                      v{appStore.appVersion || '0.3.2'}
                     </span>
                     {#if appStore.updateInfo}
                       {#if appStore.updateInfo.hasUpdate}

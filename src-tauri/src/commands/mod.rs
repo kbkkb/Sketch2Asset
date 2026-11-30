@@ -229,9 +229,16 @@ pub async fn generate_assets(
                 let (tw, th) = providers::parse_size_dims(&payload.size).unwrap_or((1024, 1024));
                 let grid_style =
                     postprocess::PixelGridStyle::from_str_opt(payload.pixel_grid_style.as_deref());
+                let (sheet_r, sheet_c) = if payload.archetype == "sprite_sheet" {
+                    parse_spritesheet_rc_hint(&payload.archetype_prompt, &payload.prompt)
+                } else {
+                    (None, None)
+                };
                 let (guide_png, cols, rows) =
-                    postprocess::render_checkerboard_guide_png(tw, th, grid_cells, grid_style)
-                        .map_err(|e| AppError::new(AppErrorCode::Internal, e))?;
+                    postprocess::render_spritesheet_checkerboard_guide_png(
+                        tw, th, grid_cells, grid_style, sheet_r, sheet_c, None,
+                    )
+                    .map_err(|e| AppError::new(AppErrorCode::Internal, e))?;
                 let guided_prompt = assemble_guided_pixel_prompt(
                     &payload,
                     sketch_bytes.is_some(),
@@ -371,6 +378,34 @@ pub async fn generate_assets(
     })
 }
 
+pub(crate) fn parse_spritesheet_rc_hint(a: &str, b: &str) -> (Option<u32>, Option<u32>) {
+    let combined = format!("{} {}", a, b).to_ascii_lowercase();
+    for pat in [
+        ("2x4", (2, 4)),
+        ("2×4", (2, 4)),
+        ("2 rows by 4 columns", (2, 4)),
+        ("2x3", (2, 3)),
+        ("2×3", (2, 3)),
+        ("2 rows by 3 columns", (2, 3)),
+        ("3x3", (3, 3)),
+        ("3×3", (3, 3)),
+        ("3 rows by 3 columns", (3, 3)),
+        ("3x4", (3, 4)),
+        ("3×4", (3, 4)),
+        ("4x4", (4, 4)),
+        ("4×4", (4, 4)),
+        ("1x4", (1, 4)),
+        ("1×4", (1, 4)),
+        ("1x6", (1, 6)),
+        ("1×6", (1, 6)),
+    ] {
+        if combined.contains(pat.0) {
+            return (Some((pat.1).0), Some((pat.1).1));
+        }
+    }
+    (None, None)
+}
+
 pub(crate) fn assemble_guided_pixel_prompt(
     p: &GeneratePayload,
     has_user_sketch: bool,
@@ -378,12 +413,24 @@ pub(crate) fn assemble_guided_pixel_prompt(
     rows: u32,
     style: postprocess::PixelGridStyle,
 ) -> String {
-    let header = postprocess::build_checkerboard_guide_prompt_rules(
+    let layout = if p.archetype == "tile_texture" {
+        postprocess::PixelGuideLayout::TileTexture
+    } else if p.archetype == "sprite_sheet" {
+        let (fr, fc) = parse_spritesheet_rc_hint(&p.archetype_prompt, &p.prompt);
+        postprocess::PixelGuideLayout::SpriteSheet {
+            frame_rows: fr,
+            frame_cols: fc,
+        }
+    } else {
+        postprocess::PixelGuideLayout::SingleSubject
+    };
+    let header = postprocess::build_checkerboard_guide_prompt_rules_with_layout(
         cols,
         rows,
         style,
-        p.archetype == "tile_texture",
+        layout,
         has_user_sketch,
+        false,
     );
     let mut stripped = p.clone();
     stripped.background_prompt.clear();
@@ -392,15 +439,26 @@ pub(crate) fn assemble_guided_pixel_prompt(
             .negative_prompt
             .split(',')
             .map(str::trim)
-            .filter(|tok| !tok.is_empty() && !tok.eq_ignore_ascii_case("checkerboard"))
+            .filter(|tok| {
+                let low = tok.to_ascii_lowercase();
+                !low.is_empty() && !low.contains("checkerboard") && !low.contains("checkered")
+            })
             .collect::<Vec<_>>()
             .join(", ");
     }
-    let body = assemble_game_asset_prompt(&stripped, has_user_sketch);
+    let body = assemble_game_asset_prompt_inner(&stripped, has_user_sketch, true);
     format!("{header}\n\n{body}")
 }
 
 pub(crate) fn assemble_game_asset_prompt(p: &GeneratePayload, has_sketch: bool) -> String {
+    assemble_game_asset_prompt_inner(p, has_sketch, false)
+}
+
+fn assemble_game_asset_prompt_inner(
+    p: &GeneratePayload,
+    has_sketch: bool,
+    is_guided_checkerboard: bool,
+) -> String {
     let mut parts = Vec::new();
     if has_sketch {
         parts.push("Based on the provided reference/sketch composition and silhouette, render a high-quality game asset:".to_string());
@@ -444,8 +502,28 @@ pub(crate) fn assemble_game_asset_prompt(p: &GeneratePayload, has_sketch: bool) 
             orient, w, h
         ));
     }
+    let mut neg_terms: Vec<String> = Vec::new();
     if !p.negative_prompt.trim().is_empty() {
-        parts.push(format!("STRICT AVOID / NEGATIVE CONSTRAINTS: {}", p.negative_prompt.trim()));
+        neg_terms.push(p.negative_prompt.trim().to_string());
+    }
+    if !is_guided_checkerboard {
+        let combined_pos = format!("{} {}", p.prompt, p.background_prompt).to_ascii_lowercase();
+        let neg_low = p.negative_prompt.to_ascii_lowercase();
+        if !combined_pos.contains("checkerboard")
+            && !combined_pos.contains("chessboard")
+            && !neg_low.contains("checkerboard")
+        {
+            neg_terms.push(
+                "fake transparency checkerboard, gray-and-white checkered grid background"
+                    .to_string(),
+            );
+        }
+    }
+    if !neg_terms.is_empty() {
+        parts.push(format!(
+            "STRICT AVOID / NEGATIVE CONSTRAINTS: {}",
+            neg_terms.join(", ")
+        ));
     }
     parts.join("\n\n")
 }
@@ -729,9 +807,17 @@ pub fn reveal_in_explorer(file_path: String) -> AppResult<()> {
     Ok(())
 }
 
-#[tauri::command]
-pub fn export_config_bundle(state: State<'_, AppState>) -> AppResult<String> {
-    let settings = get_settings(state.clone())?;
+pub(crate) fn read_hydrated_settings_state(state: &AppState) -> AppSettings {
+    state.reload_settings_from_disk();
+    let mut guard = state.settings.lock().unwrap();
+    for prof in &mut guard.profiles {
+        prof.has_key = state.secrets.has_key(&prof.id) || prof.api_mode == "comfyui";
+    }
+    guard.clone()
+}
+
+pub(crate) fn build_config_bundle_json(state: &AppState) -> AppResult<String> {
+    let settings = read_hydrated_settings_state(state);
     let projects = state.db.list_projects()?;
     let mut exported_profiles = Vec::new();
     for p in &settings.profiles {
@@ -744,87 +830,398 @@ pub fn export_config_bundle(state: State<'_, AppState>) -> AppResult<String> {
             "apiMode": p.api_mode,
             "apiModel": p.api_model,
             "models": p.models,
+            "fetchedModels": p.fetched_models,
             "comfyConfig": p.comfy_config,
         }));
     }
     let bundle = serde_json::json!({
         "app": "sketch2asset",
-        "version": 2,
+        "version": 3,
+        "exportedAt": chrono::Local::now().to_rfc3339(),
+        "preferences": {
+            "theme": settings.theme,
+            "language": settings.language,
+            "activeProfileId": settings.active_profile_id,
+            "activeProject": settings.active_project,
+            "defaultArchetype": settings.default_archetype,
+            "defaultStyle": settings.default_style,
+            "defaultBackground": settings.default_background,
+            "defaultSize": settings.default_size,
+            "closeBehavior": settings.close_behavior,
+            "decomposeExtDir": settings.decompose_ext_dir,
+            "decomposeBackend": settings.decompose_backend,
+            "decomposeQuant": settings.decompose_quant,
+            "decomposeMirror": settings.decompose_mirror,
+        },
         "profiles": exported_profiles,
         "projects": projects,
     });
-    Ok(serde_json::to_string_pretty(&bundle).unwrap_or_default())
+    serde_json::to_string_pretty(&bundle)
+        .map_err(|e| AppError::new(AppErrorCode::Internal, e.to_string()))
 }
 
-#[tauri::command]
-pub fn import_config_bundle(state: State<'_, AppState>, raw_json: String) -> AppResult<AppSettings> {
-    let val: serde_json::Value = serde_json::from_str(&raw_json)
-        .map_err(|e| AppError::new(AppErrorCode::InvalidInput, e.to_string()))?;
+pub(crate) fn apply_config_bundle_json(
+    state: &AppState,
+    raw_json: &str,
+) -> AppResult<AppSettings> {
+    let cleaned = raw_json.trim_start_matches('\u{feff}').trim();
+    let val: serde_json::Value = serde_json::from_str(cleaned)
+        .map_err(|e| AppError::new(AppErrorCode::InvalidInput, format!("Invalid JSON config: {}", e)))?;
+    if !val.is_object() {
+        return Err(AppError::new(
+            AppErrorCode::InvalidInput,
+            "Configuration file root must be a JSON object",
+        ));
+    }
 
-    if let Some(arr) = val.get("profiles").and_then(|v| v.as_array()) {
-        let mut guard = state.settings.lock().unwrap();
-        for item in arr {
-            let name = item
+    // 1. Restore project presets & style prompts into SQLite
+    if let Some(proj_arr) = val.get("projects").and_then(|v| v.as_array()) {
+        for p in proj_arr {
+            let name = p
                 .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Imported")
-                .to_string();
-            let api_base = item
-                .get("apiBase")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let api_key = item
-                .get("apiKey")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let api_mode = item
-                .get("apiMode")
+            if name.is_empty() {
+                continue;
+            }
+            let style = p
+                .get("style")
                 .and_then(|v| v.as_str())
-                .unwrap_or("images")
-                .to_string();
-            let api_model = item
-                .get("apiModel")
+                .unwrap_or("default");
+            let style_prompt = p
+                .get("stylePrompt")
                 .and_then(|v| v.as_str())
-                .unwrap_or("gpt-image-1")
-                .to_string();
-            let models: Vec<String> = item
-                .get("models")
+                .unwrap_or("");
+            let ref_imgs: Vec<String> = p
+                .get("referenceImages")
                 .and_then(|v| v.as_array())
-                .map(|m| {
-                    m.iter()
+                .map(|arr| {
+                    arr.iter()
                         .filter_map(|x| x.as_str().map(|s| s.to_string()))
                         .collect()
                 })
                 .unwrap_or_default();
-
-            let new_id = format!("prof_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            if !api_key.is_empty() {
-                state.secrets.set_key(&new_id, api_key);
-            }
-            let comfy_config = item
-                .get("comfyConfig")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            guard.profiles.push(ProviderProfile {
-                id: new_id,
-                name,
-                api_base,
-                api_mode: api_mode.clone(),
-                api_model: api_model.clone(),
-                models: if models.len() > 8 {
-                    vec![api_model]
-                } else {
-                    models.clone()
-                },
-                fetched_models: models,
-                has_key: !api_key.is_empty() || api_mode == "comfyui",
-                comfy_config,
-            });
+            let _ = state.db.upsert_project(name, style, style_prompt, &ref_imgs);
         }
     }
+
+    // 2. Merge / update provider profiles idempotently & restore preferences
+    {
+        let mut guard = state.settings.lock().unwrap();
+        let had_only_empty_default = guard.profiles.len() == 1
+            && guard.profiles[0].id == "prof_default"
+            && !state.secrets.has_key("prof_default")
+            && guard.profiles[0].api_model.trim().is_empty()
+            && guard.profiles[0].models.is_empty();
+
+        let mut id_remap: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut first_imported_id: Option<String> = None;
+
+        if let Some(arr) = val.get("profiles").and_then(|v| v.as_array()) {
+            for item in arr {
+                let src_id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Imported")
+                    .to_string();
+                let api_base = item
+                    .get("apiBase")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let api_key = item
+                    .get("apiKey")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let api_mode = item
+                    .get("apiMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("images")
+                    .to_string();
+                let api_model = item
+                    .get("apiModel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let models: Vec<String> = item
+                    .get("models")
+                    .and_then(|v| v.as_array())
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let fetched_opt: Option<Vec<String>> = item
+                    .get("fetchedModels")
+                    .and_then(|v| v.as_array())
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    });
+                let (enabled_models, fetched_pool) = match fetched_opt {
+                    Some(fm) => (models, fm),
+                    None => {
+                        let enabled = if models.len() > 8 {
+                            if api_model.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![api_model.clone()]
+                            }
+                        } else {
+                            models.clone()
+                        };
+                        (enabled, models)
+                    }
+                };
+                let comfy_config = item
+                    .get("comfyConfig")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+                let existing_idx = guard.profiles.iter().position(|p| {
+                    (!src_id.is_empty() && src_id != "prof_default" && p.id == src_id)
+                        || (p.name == name && p.api_base == api_base && p.api_mode == api_mode)
+                });
+
+                let target_id = if let Some(idx) = existing_idx {
+                    let tid = guard.profiles[idx].id.clone();
+                    if !api_key.is_empty() {
+                        state.secrets.set_key(&tid, api_key);
+                    }
+                    let has_key = state.secrets.has_key(&tid) || api_mode == "comfyui";
+                    let prev_fetched = guard.profiles[idx].fetched_models.clone();
+                    let prev_comfy = guard.profiles[idx].comfy_config.clone();
+                    guard.profiles[idx] = ProviderProfile {
+                        id: tid.clone(),
+                        name,
+                        api_base,
+                        api_mode,
+                        api_model,
+                        models: enabled_models,
+                        fetched_models: if !fetched_pool.is_empty() {
+                            fetched_pool
+                        } else {
+                            prev_fetched
+                        },
+                        has_key,
+                        comfy_config: comfy_config.or(prev_comfy),
+                    };
+                    tid
+                } else {
+                    let tid = if !src_id.is_empty()
+                        && src_id != "prof_default"
+                        && !guard.profiles.iter().any(|p| p.id == src_id)
+                    {
+                        src_id.to_string()
+                    } else {
+                        format!("prof_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+                    };
+                    if !api_key.is_empty() {
+                        state.secrets.set_key(&tid, api_key);
+                    }
+                    let has_key = state.secrets.has_key(&tid) || api_mode == "comfyui";
+                    guard.profiles.push(ProviderProfile {
+                        id: tid.clone(),
+                        name,
+                        api_base,
+                        api_mode,
+                        api_model,
+                        models: enabled_models,
+                        fetched_models: fetched_pool,
+                        has_key,
+                        comfy_config,
+                    });
+                    tid
+                };
+
+                if !src_id.is_empty() {
+                    id_remap.insert(src_id.to_string(), target_id.clone());
+                }
+                if first_imported_id.is_none() {
+                    first_imported_id = Some(target_id);
+                }
+            }
+        }
+
+        if had_only_empty_default && guard.profiles.len() > 1 {
+            guard.profiles.retain(|p| p.id != "prof_default");
+        }
+
+        let prefs = val.get("preferences").unwrap_or(&val);
+        let str_pref = |key: &str| -> Option<&str> {
+            prefs
+                .get(key)
+                .or_else(|| val.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+
+        if let Some(t) = str_pref("theme") {
+            if t == "dark" || t == "light" {
+                guard.theme = t.to_string();
+            }
+        }
+        if let Some(lang) = str_pref("language") {
+            if lang == "zh-CN" || lang == "en" {
+                guard.language = lang.to_string();
+            }
+        }
+        if let Some(ap) = str_pref("activeProject") {
+            guard.active_project = ap.to_string();
+        }
+        if let Some(v) = str_pref("defaultArchetype") {
+            guard.default_archetype = v.to_string();
+        }
+        if let Some(v) = str_pref("defaultStyle") {
+            guard.default_style = v.to_string();
+        }
+        if let Some(v) = str_pref("defaultBackground") {
+            guard.default_background = v.to_string();
+        }
+        if let Some(v) = str_pref("defaultSize") {
+            guard.default_size = v.to_string();
+        }
+        if let Some(v) = str_pref("closeBehavior") {
+            if matches!(v, "ask" | "tray" | "exit") {
+                guard.close_behavior = v.to_string();
+            }
+        }
+        if let Some(v) = str_pref("decomposeExtDir") {
+            guard.decompose_ext_dir = v.to_string();
+        }
+        if let Some(v) = str_pref("decomposeBackend") {
+            if matches!(v, "local" | "comfyui") {
+                guard.decompose_backend = v.to_string();
+            }
+        }
+        if let Some(v) = str_pref("decomposeQuant") {
+            if matches!(v, "nf4" | "bf16") {
+                guard.decompose_quant = v.to_string();
+            }
+        }
+        if let Some(v) = str_pref("decomposeMirror") {
+            if matches!(v, "hf-mirror" | "huggingface") {
+                guard.decompose_mirror = v.to_string();
+            }
+        }
+        if let Some(req_prof_id) = str_pref("activeProfileId") {
+            let mapped = id_remap
+                .get(req_prof_id)
+                .map(|s| s.as_str())
+                .unwrap_or(req_prof_id);
+            if guard.profiles.iter().any(|p| p.id == mapped) {
+                guard.active_profile_id = mapped.to_string();
+            }
+        }
+        if !guard.profiles.iter().any(|p| p.id == guard.active_profile_id) {
+            if let Some(fid) = first_imported_id {
+                guard.active_profile_id = fid;
+            } else if let Some(first) = guard.profiles.first() {
+                guard.active_profile_id = first.id.clone();
+            }
+        }
+    }
+
     state.persist_settings()?;
-    get_settings(state)
+    Ok(read_hydrated_settings_state(state))
+}
+
+#[tauri::command]
+pub fn export_config_bundle(state: State<'_, AppState>) -> AppResult<String> {
+    build_config_bundle_json(&state)
+}
+
+#[tauri::command]
+pub fn import_config_bundle(state: State<'_, AppState>, raw_json: String) -> AppResult<AppSettings> {
+    apply_config_bundle_json(&state, &raw_json)
+}
+
+#[tauri::command]
+pub async fn save_config_bundle_dialog(state: State<'_, AppState>) -> AppResult<Option<String>> {
+    let json = build_config_bundle_json(&state)?;
+    let default_name = format!(
+        "sketch2asset_config_{}.json",
+        chrono::Local::now().format("%Y-%m-%d")
+    );
+    // Use a dedicated fresh OS thread (never a reused Tokio blocking-pool thread that may already
+    // have MTA COM initialized by DirectML/ORT), guaranteeing Windows STA IFileSaveDialog works 100%.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("导出 Sketch2Asset 配置文件 / Export Config JSON")
+            .add_filter("Sketch2Asset Config (*.json)", &["json"])
+            .set_file_name(&default_name);
+        if let Some(dir) = dirs::download_dir().or_else(dirs::document_dir) {
+            if dir.exists() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        let _ = tx.send(dialog.save_file());
+    });
+    let picked = rx
+        .await
+        .map_err(|e| AppError::new(AppErrorCode::Internal, format!("Dialog channel error: {}", e)))?;
+
+    let Some(mut dest) = picked else {
+        return Ok(None);
+    };
+    if dest.extension().is_none() {
+        dest.set_extension("json");
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&dest, json.as_bytes())?;
+    let win_path = dest.to_string_lossy().replace('/', "\\");
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", win_path))
+        .spawn();
+    Ok(Some(dest.to_string_lossy().replace('\\', "/")))
+}
+
+#[tauri::command]
+pub async fn pick_and_import_config_bundle(
+    state: State<'_, AppState>,
+) -> AppResult<Option<AppSettings>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("导入 Sketch2Asset 配置文件 / Import Config JSON")
+            .add_filter("Sketch2Asset Config (*.json)", &["json"]);
+        if let Some(dir) = dirs::download_dir().or_else(dirs::document_dir) {
+            if dir.exists() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+        let _ = tx.send(dialog.pick_file());
+    });
+    let picked = rx
+        .await
+        .map_err(|e| AppError::new(AppErrorCode::Internal, format!("Dialog channel error: {}", e)))?;
+
+    let Some(src_path) = picked else {
+        return Ok(None);
+    };
+    let raw_json = fs::read_to_string(&src_path).map_err(|e| {
+        AppError::new(
+            AppErrorCode::Io,
+            format!("Failed to read '{}': {}", src_path.display(), e),
+        )
+    })?;
+    let updated = apply_config_bundle_json(&state, &raw_json)?;
+    Ok(Some(updated))
 }
 
 #[tauri::command]
@@ -1471,6 +1868,13 @@ pub struct CharacterGeneratePayload {
     pub archetype: String,
     pub anchor_data_url: Option<String>,
     pub secondary_ref_data_url: Option<String>,
+    pub pixel_grid_size: Option<u32>,
+    pub pixel_grid_style: Option<String>,
+    pub pixel_auto_snap: Option<bool>,
+    pub pixel_auto_cutout: Option<bool>,
+    pub pixel_palette_colors: Option<u32>,
+    pub sheet_rows: Option<u32>,
+    pub sheet_cols: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1534,23 +1938,32 @@ pub async fn generate_character_asset(
         .transpose()?
         .map(|b| (b, "image/png".to_string()));
 
-    let mut prompt_parts = Vec::new();
+    let mut base_prompt_parts = Vec::new();
     if !payload.prompt.trim().is_empty() {
-        prompt_parts.push(payload.prompt.trim().to_string());
+        base_prompt_parts.push(payload.prompt.trim().to_string());
     }
     if !payload.style_prompt.trim().is_empty() {
-        prompt_parts.push(payload.style_prompt.trim().to_string());
+        base_prompt_parts.push(payload.style_prompt.trim().to_string());
     }
-    prompt_parts.push(
+
+    let mut fallback_parts = base_prompt_parts.clone();
+    fallback_parts.push(
         "CRITICAL BACKGROUND RULE: Pure solid flat studio white background (#FFFFFF) only, completely uniform with zero vignette, zero backdrop gradients, zero floor plane, zero ground cast shadow, and no text labels or watermarks.".to_string(),
     );
+    let mut fallback_neg_terms = Vec::new();
     if !payload.negative_prompt.trim().is_empty() {
-        prompt_parts.push(format!(
-            "STRICT AVOID / NEGATIVE CONSTRAINTS: {}",
-            payload.negative_prompt.trim()
-        ));
+        fallback_neg_terms.push(payload.negative_prompt.trim().to_string());
     }
-    let final_prompt = prompt_parts.join("\n\n");
+    if !payload.negative_prompt.to_ascii_lowercase().contains("checkerboard") {
+        fallback_neg_terms.push(
+            "fake transparency checkerboard, gray-and-white checkered grid background".to_string(),
+        );
+    }
+    fallback_parts.push(format!(
+        "STRICT AVOID / NEGATIVE CONSTRAINTS: {}",
+        fallback_neg_terms.join(", ")
+    ));
+    let final_prompt = fallback_parts.join("\n\n");
 
     let size = if payload.size.trim().is_empty() {
         "1024x1024".to_string()
@@ -1558,7 +1971,119 @@ pub async fn generate_character_asset(
         payload.size.trim().to_string()
     };
 
-    let (raw_bytes, via) = if api_mode == "comfyui" {
+    let active_grid_cells = payload.pixel_grid_size.filter(|&g| (16..=256).contains(&g));
+    let mut skip_resize_on_save = false;
+
+    let (raw_bytes, via) = if let Some(grid_cells) = active_grid_cells {
+        let (tw, th) = providers::parse_size_dims(&size).unwrap_or((1024, 1024));
+        let grid_style =
+            postprocess::PixelGridStyle::from_str_opt(payload.pixel_grid_style.as_deref());
+        let (inferred_r, inferred_c) = parse_spritesheet_rc_hint(&payload.prompt, "");
+        let sheet_r = payload.sheet_rows.filter(|&v| v >= 1).or(inferred_r);
+        let sheet_c = payload.sheet_cols.filter(|&v| v >= 1).or(inferred_c);
+        let is_sheet = payload.sub_mode == "spritesheet" || payload.archetype == "sprite_sheet";
+
+        let pose_overlay_img = if is_sheet {
+            secondary_bytes
+                .as_ref()
+                .and_then(|(b, _)| image::load_from_memory(b).ok())
+        } else {
+            None
+        };
+        let (guide_png, cols, rows) = postprocess::render_spritesheet_checkerboard_guide_png(
+            tw,
+            th,
+            grid_cells,
+            grid_style,
+            if is_sheet { sheet_r } else { None },
+            if is_sheet { sheet_c } else { None },
+            pose_overlay_img.as_ref(),
+        )
+        .map_err(|e| AppError::new(AppErrorCode::Internal, e))?;
+
+        let layout = if is_sheet {
+            postprocess::PixelGuideLayout::SpriteSheet {
+                frame_rows: sheet_r,
+                frame_cols: sheet_c,
+            }
+        } else {
+            postprocess::PixelGuideLayout::SingleSubject
+        };
+        let header = postprocess::build_checkerboard_guide_prompt_rules_with_layout(
+            cols,
+            rows,
+            grid_style,
+            layout,
+            anchor_bytes.is_some(),
+            pose_overlay_img.is_some(),
+        );
+        let mut guided_parts = vec![header];
+        guided_parts.extend(base_prompt_parts);
+        if !payload.negative_prompt.trim().is_empty() {
+            let cleaned_neg = payload
+                .negative_prompt
+                .split(',')
+                .map(str::trim)
+                .filter(|tok| {
+                    let low = tok.to_ascii_lowercase();
+                    !low.is_empty() && !low.contains("checkerboard") && !low.contains("checkered")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !cleaned_neg.is_empty() {
+                guided_parts.push(format!(
+                    "STRICT AVOID / NEGATIVE CONSTRAINTS: {}",
+                    cleaned_neg
+                ));
+            }
+        }
+        let guided_prompt = guided_parts.join("\n\n");
+
+        let (mut b, mut ep) = providers::generate_with_grid_guide(
+            &state.http,
+            &api_mode,
+            &api_base,
+            &api_key,
+            &model,
+            &guided_prompt,
+            &final_prompt,
+            &payload.negative_prompt,
+            &size,
+            anchor_bytes.clone(),
+            guide_png,
+            comfy_cfg.as_ref(),
+        )
+        .await?;
+
+        if payload.pixel_auto_snap.unwrap_or(true) && !ep.contains("grid-fallback") {
+            if let Ok(mut dyn_img) = image::load_from_memory(&b) {
+                if dyn_img.width() != tw || dyn_img.height() != th {
+                    dyn_img = fit_image_to_target_size(dyn_img, tw, th);
+                }
+                let do_cutout = payload
+                    .pixel_auto_cutout
+                    .unwrap_or(grid_style == postprocess::PixelGridStyle::Chroma);
+                let (snapped, _native, scols, srows) = postprocess::snap_guided_pixel_art(
+                    &dyn_img.to_rgba8(),
+                    grid_cells,
+                    grid_style,
+                    do_cutout,
+                    false,
+                    payload.pixel_palette_colors,
+                );
+                let mut cur = std::io::Cursor::new(Vec::new());
+                if image::DynamicImage::ImageRgba8(snapped)
+                    .write_to(&mut cur, image::ImageFormat::Png)
+                    .is_ok()
+                {
+                    b = cur.into_inner();
+                    skip_resize_on_save = true;
+                }
+                ep = format!("{} [grid-{}x{}]", ep, scols, srows);
+            }
+        }
+        (b, ep)
+    } else if api_mode == "comfyui" {
         providers::comfyui::generate_via_comfyui(
             &state.http,
             &api_base,
@@ -1651,6 +2176,7 @@ pub async fn generate_character_asset(
         payload.archetype.trim()
     };
 
+    let _ = skip_resize_on_save;
     let asset = save_generated_image(
         &state,
         &raw_bytes,
@@ -2575,5 +3101,95 @@ mod tests {
 
         assert!(validate_release_download_url("https://evil.example.com/patch.zip").is_err());
         assert!(validate_release_download_url("https://github.com/kbkkb/Sketch2Asset/releases/download/v0.2.2/setup.exe").is_err());
+    }
+
+    #[test]
+    fn test_config_bundle_export_import_roundtrip_idempotent_and_v1_bom() {
+        let base_a = std::env::temp_dir().join(format!("s2a_cfg_a_{}", uuid::Uuid::new_v4()));
+        let base_b = std::env::temp_dir().join(format!("s2a_cfg_b_{}", uuid::Uuid::new_v4()));
+        let state_a = AppState::initialize(base_a.join("appdata"), base_a.join("ws")).unwrap();
+
+        // Populate custom profile (>8 models!), API key, preferences, and SQLite project in state_a
+        let prof_id = "prof_test_1".to_string();
+        state_a.secrets.set_key(&prof_id, "sk-test-secret-999");
+        let ten_models: Vec<String> = (1..=10).map(|i| format!("model-{}", i)).collect();
+        {
+            let mut g = state_a.settings.lock().unwrap();
+            g.theme = "light".to_string();
+            g.language = "en".to_string();
+            g.default_style = "pixel".to_string();
+            g.close_behavior = "tray".to_string();
+            g.active_project = "PixelQuest".to_string();
+            g.active_profile_id = prof_id.clone();
+            g.profiles = vec![ProviderProfile {
+                id: prof_id.clone(),
+                name: "Gemini Hub".to_string(),
+                api_base: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                api_mode: "chat".to_string(),
+                api_model: "model-3".to_string(),
+                models: ten_models.clone(),
+                fetched_models: ten_models.clone(),
+                has_key: true,
+                comfy_config: None,
+            }];
+        }
+        state_a.persist_settings().unwrap();
+        state_a
+            .db
+            .upsert_project("PixelQuest", "pixel", "16-bit crisp RPG", &[])
+            .unwrap();
+
+        let exported = build_config_bundle_json(&state_a).unwrap();
+        assert!(exported.contains("\"sk-test-secret-999\""));
+        assert!(exported.contains("\"PixelQuest\""));
+
+        // Import into a brand-new clean state_b (with UTF-8 BOM prefix to verify Notepad safety)
+        let state_b = AppState::initialize(base_b.join("appdata"), base_b.join("ws")).unwrap();
+        let with_bom = format!("\u{feff}{}", exported);
+        let imported_once = apply_config_bundle_json(&state_b, &with_bom).unwrap();
+        assert_eq!(
+            imported_once.profiles.len(),
+            1,
+            "Factory empty prof_default should be replaced by real imported profile"
+        );
+        assert_eq!(imported_once.active_profile_id, prof_id);
+        assert_eq!(imported_once.theme, "light");
+        assert_eq!(imported_once.language, "en");
+        assert_eq!(imported_once.default_style, "pixel");
+        assert_eq!(imported_once.close_behavior, "tray");
+        assert_eq!(
+            imported_once.profiles[0].models.len(),
+            10,
+            "All 10 enabled models must be preserved without >8 truncation"
+        );
+        assert_eq!(
+            state_b.secrets.get_key(&prof_id).as_deref(),
+            Some("sk-test-secret-999")
+        );
+        let projs = state_b.db.list_projects().unwrap();
+        assert!(projs.iter().any(|p| p.name == "PixelQuest" && p.style == "pixel"));
+
+        // Re-importing the exact same bundle MUST be idempotent (no duplicate profiles!)
+        let imported_twice = apply_config_bundle_json(&state_b, &exported).unwrap();
+        assert_eq!(imported_twice.profiles.len(), 1);
+
+        // Also verify legacy v1 config.json compatibility
+        let v1_json = r#"{
+            "profiles": [
+                {
+                    "name": "Legacy OpenAI",
+                    "apiBase": "https://api.openai.com/v1",
+                    "apiKey": "sk-legacy-123",
+                    "apiMode": "images",
+                    "apiModel": "gpt-image-1",
+                    "models": ["gpt-image-1", "dall-e-3"]
+                }
+            ]
+        }"#;
+        let after_v1 = apply_config_bundle_json(&state_b, v1_json).unwrap();
+        assert_eq!(after_v1.profiles.len(), 2);
+
+        let _ = fs::remove_dir_all(&base_a);
+        let _ = fs::remove_dir_all(&base_b);
     }
 }

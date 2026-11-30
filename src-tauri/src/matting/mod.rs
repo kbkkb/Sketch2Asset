@@ -1429,17 +1429,19 @@ pub fn compose_rgba(
     let copy_len = n.min(alpha_in.len());
     alpha_src[..copy_len].copy_from_slice(&alpha_in[..copy_len]);
 
-    // 1. Estimate background color (bgc) from border pixels where alpha < 0.1
-    let mut br = Vec::new();
-    let mut bg = Vec::new();
-    let mut bb = Vec::new();
-
+    // 1. Estimate background color(s) (bgc_hi / bgc_lo) from border pixels where alpha < 0.1.
+    //    Splitting border samples by luminance cleanly captures alternating two-tone checkerboards
+    //    (mint chroma-key, neutral gray, or AI-hallucinated grids) while collapsing to a single
+    //    color on uniform studio backdrops.
+    let mut border_samples: Vec<[f32; 3]> = Vec::new();
     let mut push_border = |x: usize, y: usize| {
         let idx = y * w + x;
         if alpha_src[idx] < 0.1 {
-            br.push(raw_rgb[idx * 3] as f32);
-            bg.push(raw_rgb[idx * 3 + 1] as f32);
-            bb.push(raw_rgb[idx * 3 + 2] as f32);
+            border_samples.push([
+                raw_rgb[idx * 3] as f32,
+                raw_rgb[idx * 3 + 1] as f32,
+                raw_rgb[idx * 3 + 2] as f32,
+            ]);
         }
     };
 
@@ -1456,8 +1458,29 @@ pub fn compose_rgba(
         }
     }
 
-    let bgc = if br.len() > 50 {
-        [median_f32(&mut br), median_f32(&mut bg), median_f32(&mut bb)]
+    let median_triplet = |slice: &[[f32; 3]]| -> [f32; 3] {
+        let mut rs: Vec<f32> = slice.iter().map(|c| c[0]).collect();
+        let mut gs: Vec<f32> = slice.iter().map(|c| c[1]).collect();
+        let mut bs: Vec<f32> = slice.iter().map(|c| c[2]).collect();
+        [median_f32(&mut rs), median_f32(&mut gs), median_f32(&mut bs)]
+    };
+
+    let (bgc, bgc_alt, has_dual_bg) = if border_samples.len() > 50 {
+        let overall = median_triplet(&border_samples);
+        border_samples.sort_by(|a, b| {
+            let la = 0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2];
+            let lb = 0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2];
+            lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let half = border_samples.len() / 2;
+        let hi = median_triplet(&border_samples[..half]);
+        let lo = median_triplet(&border_samples[half..]);
+        let sep = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+        if (8.0..=125.0).contains(&sep) {
+            (hi, lo, true)
+        } else {
+            (overall, overall, false)
+        }
     } else {
         let corners = [
             0,
@@ -1465,10 +1488,27 @@ pub fn compose_rgba(
             (h.saturating_sub(1)) * w,
             (h.saturating_sub(1)) * w + w.saturating_sub(1),
         ];
-        let mut cr: Vec<f32> = corners.iter().map(|&i| raw_rgb[i * 3] as f32).collect();
-        let mut cg: Vec<f32> = corners.iter().map(|&i| raw_rgb[i * 3 + 1] as f32).collect();
-        let mut cb: Vec<f32> = corners.iter().map(|&i| raw_rgb[i * 3 + 2] as f32).collect();
-        [median_f32(&mut cr), median_f32(&mut cg), median_f32(&mut cb)]
+        let cs: Vec<[f32; 3]> = corners
+            .iter()
+            .map(|&i| {
+                [
+                    raw_rgb[i * 3] as f32,
+                    raw_rgb[i * 3 + 1] as f32,
+                    raw_rgb[i * 3 + 2] as f32,
+                ]
+            })
+            .collect();
+        let cmed = median_triplet(&cs);
+        (cmed, cmed, false)
+    };
+
+    let closer_bg = |r: f32, g: f32, b: f32| -> [f32; 3] {
+        if !has_dual_bg {
+            return bgc;
+        }
+        let d1 = (r - bgc[0]).powi(2) + (g - bgc[1]).powi(2) + (b - bgc[2]).powi(2);
+        let d2 = (r - bgc_alt[0]).powi(2) + (g - bgc_alt[1]).powi(2) + (b - bgc_alt[2]).powi(2);
+        if d2 < d1 { bgc_alt } else { bgc }
     };
 
     let mut chroma_arr = vec![0.0_f32; n];
@@ -1483,9 +1523,10 @@ pub fn compose_rgba(
         let c_min = r.min(g).min(b);
         chroma_arr[i] = c_max - c_min;
         c_max_arr[i] = c_max;
-        let dr = r - bgc[0];
-        let dg = g - bgc[1];
-        let db = b - bgc[2];
+        let ref_bg = closer_bg(r, g, b);
+        let dr = r - ref_bg[0];
+        let dg = g - ref_bg[1];
+        let db = b - ref_bg[2];
         rel_chroma_arr[i] = dr.max(dg).max(db) - dr.min(dg).min(db);
         d_pc_arr[i] = (dr * dr + dg * dg + db * db).sqrt();
     }
@@ -1608,12 +1649,19 @@ pub fn compose_rgba(
         }
     }
 
-    // 3. Backdrop Pocket & Fringe Cleanup
+    // 3. Backdrop Pocket & Fringe Cleanup (supports light neutral backdrops & pastel-mint checkerboards)
     let bgc_max = bgc[0].max(bgc[1]).max(bgc[2]);
     let bgc_min = bgc[0].min(bgc[1]).min(bgc[2]);
-    let bgc_chroma = bgc_max - bgc_min;
-    let bgc_luma = 0.299 * bgc[0] + 0.587 * bgc[1] + 0.114 * bgc[2];
-    let is_light_neutral_bg = bgc_luma >= 160.0 && bgc_chroma <= 40.0;
+    let alt_max = bgc_alt[0].max(bgc_alt[1]).max(bgc_alt[2]);
+    let alt_min = bgc_alt[0].min(bgc_alt[1]).min(bgc_alt[2]);
+    let bgc_chroma = (bgc_max - bgc_min).max(alt_max - alt_min);
+    let bgc_luma = (0.299 * bgc[0] + 0.587 * bgc[1] + 0.114 * bgc[2])
+        .min(0.299 * bgc_alt[0] + 0.587 * bgc_alt[1] + 0.114 * bgc_alt[2]);
+    let is_pastel_mint_bg = bgc_luma >= 165.0
+        && bgc_chroma <= 72.0
+        && bgc[1] > bgc[0].max(bgc[2]) + 8.0
+        && bgc_alt[1] > bgc_alt[0].max(bgc_alt[2]) + 8.0;
+    let is_light_neutral_bg = (bgc_luma >= 160.0 && bgc_chroma <= 40.0) || is_pastel_mint_bg;
     let max_pocket_chroma = (bgc_chroma + 10.0).max(18.0);
     let max_pocket_chroma_strict = (bgc_chroma + 6.0).max(12.0);
 
@@ -1852,23 +1900,24 @@ pub fn compose_rgba(
                 }
 
                 if let Some(fc) = core_rgb {
-                    let vx = fc[0] - bgc[0];
-                    let vy = fc[1] - bgc[1];
-                    let vz = fc[2] - bgc[2];
+                    let px_r = raw_rgb[idx * 3] as f32;
+                    let px_g = raw_rgb[idx * 3 + 1] as f32;
+                    let px_b = raw_rgb[idx * 3 + 2] as f32;
+                    let ref_bg = closer_bg(px_r, px_g, px_b);
+                    let vx = fc[0] - ref_bg[0];
+                    let vy = fc[1] - ref_bg[1];
+                    let vz = fc[2] - ref_bg[2];
                     let seg_sq = vx * vx + vy * vy + vz * vz;
                     if seg_sq >= 2025.0 {
-                        // |F_core - bgc| >= 45
-                        let px_r = raw_rgb[idx * 3] as f32;
-                        let px_g = raw_rgb[idx * 3 + 1] as f32;
-                        let px_b = raw_rgb[idx * 3 + 2] as f32;
-                        let wx = px_r - bgc[0];
-                        let wy = px_g - bgc[1];
-                        let wz = px_b - bgc[2];
+                        // |F_core - ref_bg| >= 45
+                        let wx = px_r - ref_bg[0];
+                        let wy = px_g - ref_bg[1];
+                        let wz = px_b - ref_bg[2];
                         let t = (wx * vx + wy * vy + wz * vz) / seg_sq;
                         if (0.12..=0.92).contains(&t) {
-                            let proj_r = bgc[0] + t * vx;
-                            let proj_g = bgc[1] + t * vy;
-                            let proj_b = bgc[2] + t * vz;
+                            let proj_r = ref_bg[0] + t * vx;
+                            let proj_g = ref_bg[1] + t * vy;
+                            let proj_b = ref_bg[2] + t * vz;
                             let perp_sq = (px_r - proj_r).powi(2)
                                 + (px_g - proj_g).powi(2)
                                 + (px_b - proj_b).powi(2);

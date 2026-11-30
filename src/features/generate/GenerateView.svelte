@@ -56,7 +56,7 @@
   let activeModifierIds = $state<string[]>([]);
   let activeNegativeIds = $state<string[]>(['no_text', 'no_crop']);
   let customNegativeDraft = $state('');
-  let pixelGridSize = $state<0 | 16 | 32 | 48 | 64 | 96 | 128>(64);
+  let pixelGridSize = $state<0 | 16 | 32 | 48 | 64 | 96 | 128 | 192>(64);
   let pixelGridStyle = $state<'neutral' | 'chroma'>('chroma');
   let pixelAutoSnap = $state(true);
   let pixelAutoCutout = $state(true);
@@ -167,9 +167,9 @@
         : ['no_text', 'no_crop'];
       customNegativeDraft = savedDraft.customNegativeDraft || '';
       autoInjectStyleRef = savedDraft.autoInjectStyleRef ?? true;
-      pixelGridSize = ([0, 16, 32, 48, 64, 96, 128].includes(savedDraft.pixelGridSize)
+      pixelGridSize = ([0, 16, 32, 48, 64, 96, 128, 192].includes(savedDraft.pixelGridSize)
         ? savedDraft.pixelGridSize
-        : 64) as 0 | 16 | 32 | 48 | 64 | 96 | 128;
+        : 64) as 0 | 16 | 32 | 48 | 64 | 96 | 128 | 192;
       pixelGridStyle = savedDraft.pixelGridStyle === 'neutral' ? 'neutral' : 'chroma';
       pixelAutoSnap = savedDraft.pixelAutoSnap ?? true;
       pixelAutoCutout = savedDraft.pixelAutoCutout ?? true;
@@ -1257,10 +1257,11 @@
             </div>
 
             <div class="flex items-center gap-1">
-              {#each [0, 16, 32, 48, 64, 96, 128] as g (g)}
+              {#each (selectedArchetype === 'sprite_sheet' ? [0, 48, 64, 96, 128, 192] : [0, 16, 32, 48, 64, 96, 128]) as g (g)}
                 <button
                   type="button"
-                  onclick={() => (pixelGridSize = g as 0 | 16 | 32 | 48 | 64 | 96 | 128)}
+                  onclick={() =>
+                    (pixelGridSize = g as 0 | 16 | 32 | 48 | 64 | 96 | 128 | 192)}
                   class="rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold transition-all {pixelGridSize ===
                   g
                     ? 'border-accent bg-accent text-accent-ink'

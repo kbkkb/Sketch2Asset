@@ -237,6 +237,10 @@
   let sheetCols = $state(4);
   let spriteExtraPrompt = $state('');
   let injectSafeGridGuide = $state(true);
+  let spritePixelGridPerFrame = $state<0 | 32 | 48 | 64>(48);
+  let spritePixelGridStyle = $state<'chroma' | 'neutral'>('chroma');
+  let spritePixelAutoCutout = $state(true);
+  let spritePreSnappedByGuide = $state(false);
 
   // Anti-Out-of-Bounds Slicing & Pivot Alignment Options
   let spriteRemoveBg = $state(true);
@@ -533,6 +537,9 @@
       sheetCols: 4,
       spriteExtraPrompt: '',
       injectSafeGridGuide: true,
+      spritePixelGridPerFrame: 48 as 0 | 32 | 48 | 64,
+      spritePixelGridStyle: 'chroma' as 'chroma' | 'neutral',
+      spritePixelAutoCutout: true,
       spriteRemoveBg: true,
       spriteSmartIsland: true,
       spritePreventClip: true,
@@ -576,6 +583,11 @@
     sheetCols = saved.sheetCols ?? 4;
     spriteExtraPrompt = saved.spriteExtraPrompt || '';
     injectSafeGridGuide = saved.injectSafeGridGuide ?? true;
+    spritePixelGridPerFrame = ([0, 32, 48, 64].includes(saved.spritePixelGridPerFrame)
+      ? saved.spritePixelGridPerFrame
+      : 48) as 0 | 32 | 48 | 64;
+    spritePixelGridStyle = saved.spritePixelGridStyle === 'neutral' ? 'neutral' : 'chroma';
+    spritePixelAutoCutout = saved.spritePixelAutoCutout ?? true;
     spriteRemoveBg = saved.spriteRemoveBg ?? true;
     spriteSmartIsland = saved.spriteSmartIsland ?? true;
     spritePreventClip = saved.spritePreventClip ?? true;
@@ -844,6 +856,9 @@
       sheetCols,
       spriteExtraPrompt,
       injectSafeGridGuide,
+      spritePixelGridPerFrame,
+      spritePixelGridStyle,
+      spritePixelAutoCutout,
       spriteRemoveBg,
       spriteSmartIsland,
       spritePreventClip,
@@ -1442,13 +1457,14 @@
     rebuildSpriteFrames();
   }
 
-  async function loadSpriteSheetFromDataUrl(durl: string) {
+  async function loadSpriteSheetFromDataUrl(durl: string, preSnapped = false) {
     const im = await loadHtmlImage(durl);
     const cv = document.createElement('canvas');
     cv.width = im.naturalWidth || im.width;
     cv.height = im.naturalHeight || im.height;
     cv.getContext('2d', { willReadFrequently: true })!.drawImage(im, 0, 0);
 
+    spritePreSnappedByGuide = preSnapped;
     spriteSheetCanvas = cv;
     spriteSheetDataUrl = durl;
     frameTweaks = Array.from({ length: sheetRows * sheetCols }, () => ({
@@ -1490,7 +1506,7 @@
       alignPivot: spriteAlignPivot,
       preserveVerticalArc: spritePreserveArc,
       baselineRatio: spriteBaselineRatio,
-      pixelClean: spritePixelClean,
+      pixelClean: spritePixelClean && !spritePreSnappedByGuide,
       smartIslandSlice: spriteSmartIsland,
       preventClipping: spritePreventClip,
       frameTweaks
@@ -1633,17 +1649,37 @@
       }
 
       const effectivePoseRef = spritePoseRefDataUrl;
-      let primaryRef: string | null = spriteCharRefDataUrl || effectivePoseRef || null;
-      let secondaryRef: string | null =
-        spriteCharRefDataUrl && effectivePoseRef ? effectivePoseRef : null;
-      if (!effectivePoseRef && injectSafeGridGuide) {
-        const gridGuideUrl = buildSafeGridGuideDataUrl(sheetRows, sheetCols, targetW, targetH);
-        if (primaryRef) {
-          secondaryRef = gridGuideUrl;
-        } else {
-          primaryRef = gridGuideUrl;
+      const usePixelCheckerGuide =
+        (selectedStyle === 'pixel' || spritePixelClean) && spritePixelGridPerFrame > 0;
+      const shortSideCells = usePixelCheckerGuide
+        ? Math.min(
+            256,
+            Math.max(32, (targetW >= targetH ? sheetRows : sheetCols) * spritePixelGridPerFrame)
+          )
+        : null;
+
+      let primaryRef: string | null = null;
+      let secondaryRef: string | null = null;
+      if (usePixelCheckerGuide) {
+        // Backend generates a frame-aligned micro-contrast checkerboard canvas (and overlays 3D pose if present)
+        primaryRef = spriteCharRefDataUrl || null;
+        secondaryRef = effectivePoseRef || null;
+      } else {
+        primaryRef = spriteCharRefDataUrl || effectivePoseRef || null;
+        secondaryRef = spriteCharRefDataUrl && effectivePoseRef ? effectivePoseRef : null;
+        if (!effectivePoseRef && injectSafeGridGuide) {
+          const gridGuideUrl = buildSafeGridGuideDataUrl(sheetRows, sheetCols, targetW, targetH);
+          if (primaryRef) {
+            secondaryRef = gridGuideUrl;
+          } else {
+            primaryRef = gridGuideUrl;
+          }
         }
       }
+
+      const padRule = usePixelCheckerGuide
+        ? 'untouched micro-checkerboard background padding'
+        : 'white padding';
 
       const promptParts = [
         '2D game sprite sheet of sequential character animation frames, uniform phase progression with distinct limb silhouette changes between every consecutive frame (strictly NO duplicate or near-identical adjacent poses).',
@@ -1654,7 +1690,7 @@
         effectivePoseRef
           ? '3D POSE SKELETON CONDITIONING: Strictly follow the sequential keyframe poses, camera perspective, head-to-body ratio, and limb choreography shown in the 3D color-coded stickman reference grid (cyan = left arm/leg, coral/amber = right arm/leg, lime = weapon, slate = torso/head), while replacing the stickman with the full character design!'
           : '',
-        `GRID & SAFE MARGIN RULE: Arrange strictly as a clean ${sheetRows} rows by ${sheetCols} columns grid (${totalFrames} sequential frames total, reading left-to-right, top-to-bottom). Keep each frame's character AND extended weapon/slash effects strictly inside the center 70% safe zone of its own cell with at least 15% white padding around all 4 sides of every cell — NEVER touch the canvas border or cross into adjacent cells! Do NOT draw visible grid lines or numbers.`,
+        `GRID & SAFE MARGIN RULE: Arrange strictly as a clean ${sheetRows} rows by ${sheetCols} columns grid (${totalFrames} sequential frames total, reading left-to-right, top-to-bottom). Keep each frame's character AND extended weapon/slash effects strictly inside the center 70% safe zone of its own cell with at least 15% ${padRule} around all 4 sides of every cell — NEVER touch the canvas border or cross into adjacent cells! Do NOT draw visible grid lines or numbers.`,
         spriteCharRefDataUrl
           ? 'Strictly keep the exact same character design, proportions, colors, and outfit from the reference character image across all frames.'
           : ''
@@ -1670,13 +1706,22 @@
         project: targetProj,
         archetype: 'sprite_sheet',
         anchorDataUrl: primaryRef,
-        secondaryRefDataUrl: secondaryRef
+        secondaryRefDataUrl: secondaryRef,
+        pixelGridSize: shortSideCells,
+        pixelGridStyle: usePixelCheckerGuide ? spritePixelGridStyle : undefined,
+        pixelAutoSnap: usePixelCheckerGuide ? true : undefined,
+        pixelAutoCutout: usePixelCheckerGuide ? spritePixelAutoCutout : undefined,
+        sheetRows,
+        sheetCols
       });
 
       await Promise.all([refreshGallery(), appStore.refreshProjects()]);
       appStore.notifyAssetsChanged();
       spriteSheetAssetId = res.asset.id;
-      await loadSpriteSheetFromDataUrl(res.imageDataUrl);
+      await loadSpriteSheetFromDataUrl(
+        res.imageDataUrl,
+        Boolean(res.via?.includes('[grid-'))
+      );
       appStore.toast(
         'ok',
         i18n.locale === 'en'
@@ -2762,7 +2807,7 @@
                           src={prevOnionFrame.dataUrl}
                           alt="Onion Skin"
                           class="pointer-events-none absolute inset-0 h-full w-full object-contain opacity-30 saturate-50"
-                          style="image-rendering: {spritePixelClean ? 'pixelated' : 'auto'};"
+                          style="image-rendering: {spritePixelClean || spritePreSnappedByGuide || selectedStyle === 'pixel' ? 'pixelated' : 'auto'};"
                         />
                       {/if}
 
@@ -3076,7 +3121,7 @@
                             src={frame.dataUrl}
                             alt="Frame #{frame.index + 1}"
                             class="max-h-14 max-w-14 object-contain"
-                            style="image-rendering: {spritePixelClean ? 'pixelated' : 'auto'};"
+                            style="image-rendering: {spritePixelClean || spritePreSnappedByGuide || selectedStyle === 'pixel' ? 'pixelated' : 'auto'};"
                           />
                         </button>
                         <span class="pointer-events-none absolute top-1 left-1.5 font-mono text-[10px] font-bold text-fg-muted">
@@ -3642,11 +3687,71 @@
             ></textarea>
           </div>
 
-          <!-- Generation-Time Safe Grid Guide Option -->
-          <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink-0/60 px-2.5 py-1.5 text-[11px] text-fg">
-            <input type="checkbox" bind:checked={injectSafeGridGuide} class="accent-accent" />
-            <span>{i18n.t('char_inject_grid_guide')}</span>
-          </label>
+          <!-- Generation-Time Grid Guide Option (Pixel Checkerboard in Pixel Mode, Safe Box Guide otherwise) -->
+          {#if selectedStyle === 'pixel' || spritePixelClean}
+            <div class="flex flex-col gap-1.5 rounded-xl border border-accent/35 bg-accent/5 p-2.5 text-[11px]">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-bold text-accent">
+                  {i18n.locale === 'en' ? 'Pixel Checkerboard Guide' : '像素棋盘分格画布'}
+                </span>
+                <div class="flex items-center gap-1">
+                  {#each [0, 32, 48, 64] as pf (pf)}
+                    <button
+                      type="button"
+                      onclick={() => (spritePixelGridPerFrame = pf as 0 | 32 | 48 | 64)}
+                      class="rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold transition-all {spritePixelGridPerFrame ===
+                      pf
+                        ? 'border-accent bg-accent text-accent-ink'
+                        : 'border-line bg-ink-2/70 text-fg-muted hover:text-fg'}"
+                    >
+                      {pf === 0 ? i18n.t('pixel_guide_off') : `${pf}px`}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              {#if spritePixelGridPerFrame > 0}
+                <div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                  <div class="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onclick={() => {
+                        spritePixelGridStyle = 'chroma';
+                        spritePixelAutoCutout = true;
+                      }}
+                      class="rounded border px-1.5 py-0.5 text-[10px] font-medium transition-all {spritePixelGridStyle ===
+                      'chroma'
+                        ? 'border-ok/60 bg-ok/15 text-ok font-semibold'
+                        : 'border-line bg-ink-2/60 text-fg-muted hover:text-fg'}"
+                    >
+                      {i18n.t('pixel_guide_chroma')}
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => (spritePixelGridStyle = 'neutral')}
+                      class="rounded border px-1.5 py-0.5 text-[10px] font-medium transition-all {spritePixelGridStyle ===
+                      'neutral'
+                        ? 'border-accent/60 bg-accent/15 text-accent font-semibold'
+                        : 'border-line bg-ink-2/60 text-fg-muted hover:text-fg'}"
+                    >
+                      {i18n.t('pixel_guide_neutral')}
+                    </button>
+                  </div>
+                  <label class="flex cursor-pointer items-center gap-1 text-[10px] text-fg-muted hover:text-fg">
+                    <input type="checkbox" bind:checked={spritePixelAutoCutout} class="accent-accent" />
+                    <span>{i18n.t('pixel_guide_cutout')}</span>
+                  </label>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if !((selectedStyle === 'pixel' || spritePixelClean) && spritePixelGridPerFrame > 0)}
+            <label class="flex cursor-pointer items-center gap-2 rounded-lg border border-line bg-ink-0/60 px-2.5 py-1.5 text-[11px] text-fg">
+              <input type="checkbox" bind:checked={injectSafeGridGuide} class="accent-accent" />
+              <span>{i18n.t('char_inject_grid_guide')}</span>
+            </label>
+          {/if}
 
           <button
             type="button"

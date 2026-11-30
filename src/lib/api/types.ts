@@ -216,6 +216,13 @@ export interface CharacterGeneratePayload {
   archetype: string;
   anchorDataUrl?: string | null;
   secondaryRefDataUrl?: string | null;
+  pixelGridSize?: number | null;
+  pixelGridStyle?: 'neutral' | 'chroma';
+  pixelAutoSnap?: boolean;
+  pixelAutoCutout?: boolean;
+  pixelPaletteColors?: number | null;
+  sheetRows?: number | null;
+  sheetCols?: number | null;
 }
 
 export interface CharacterGenerateResponse {

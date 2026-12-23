@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Decompose-2.5D_23+_Layers-ec4899.svg" alt="2.5D Layer Decompose">
   <img src="https://img.shields.io/badge/Agent-MCP_Server_(13_Tools)-6366f1.svg" alt="MCP Server">
   <img src="https://img.shields.io/badge/Workflow-ComfyUI_Ready-06b6d4.svg" alt="ComfyUI Ready">
-  <img src="https://img.shields.io/badge/License-MIT-22c55e.svg" alt="MIT License">
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-22c55e.svg" alt="MITNC-1.0 License">
 </p>
 
 ---
@@ -236,6 +236,6 @@ sketch2asset/
 
 特别鸣谢 **[LINUX DO](https://linux.do/)** 社区以及所有在开发、重构、模型测试与游戏管线调优过程中提供灵感、技术讨论与无私支持的伙伴们！
 
-## 开源协议
+## 许可协议
 
-本项目基于 [MIT License](LICENSE) 开源，可自由用于个人独立游戏与商业游戏项目开发。
+本项目采用 [MIT + NO CLAUDE 协议（MITNC-1.0）](LICENSE)（`LicenseRef-MITNC-1.0`，源代码可用）。除 Anthropic, PBC 及其关联方、员工/承包商、爬虫、训练/评测管线与模型外，可自由用于个人独立游戏与商业游戏项目开发。

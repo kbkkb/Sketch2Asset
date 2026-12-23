@@ -3,6 +3,7 @@ name = "sketch2asset"
 version = "0.3.2"
 description = "Sketch2Asset — AI Game Asset Forge Desktop Client"
 authors = ["kb"]
+license-file = "../LICENSE"
 edition = "2021"
 default-run = "sketch2asset"
 

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Decompose-2.5D_23+_Layers-ec4899.svg" alt="2.5D Layer Decompose">
   <img src="https://img.shields.io/badge/Agent-MCP_Server_(13_Tools)-6366f1.svg" alt="MCP Server">
   <img src="https://img.shields.io/badge/Workflow-ComfyUI_Ready-06b6d4.svg" alt="ComfyUI Ready">
-  <img src="https://img.shields.io/badge/License-MIT-22c55e.svg" alt="MIT License">
+  <img src="https://img.shields.io/badge/License-MITNC--1.0-22c55e.svg" alt="MITNC-1.0 License">
 </p>
 
 ---
@@ -234,4 +234,4 @@ Special thanks to the **[LINUX DO](https://linux.do/)** community and all develo
 
 ## License
 
-Released under the [MIT License](LICENSE). Free for both personal indie projects and commercial game development.
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`, source-available). Free for personal indie projects, commercial game development, and all non-Excluded parties; Anthropic, PBC and its affiliates, systems, and models are expressly excluded.
